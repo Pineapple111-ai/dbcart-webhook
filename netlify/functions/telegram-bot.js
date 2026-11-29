@@ -1,5 +1,6 @@
 // 디비알림봇 명령어 처리
-// - 보고 방: /광고(기간·일별 가능), /상담(대출), /상담가전, /상담현금화, /정산 (하루 또는 기간, 주차별·총누적 포함), /잔액, /메뉴 (+ 버튼)
+// - 보고 방: /광고(기간·일별·주차별 가능), /상담(대출), /상담가전, /상담현금화,
+//            /정산 (하루·기간·주차별, 월 누적·총누적 포함), /잔액, /메뉴 (+ 버튼)
 // - 디비 (여성대출) 방: /삭제, /보고 (기간 가능)
 // - 디비 (가전공구) 방: /삭제, /보고 (기간 가능), /상담 (+ 날짜)
 // - DB (현금화) 방: /삭제, /보고 (기간 가능), /상담 (+ 날짜)
@@ -13,6 +14,9 @@ const CASH_START = "2026-11-21";
 
 // 일별 보고 최대 일수
 const MAX_DAILY_DAYS = 62;
+
+// 주차별 광고 보고 최대 일수 (약 6개월)
+const MAX_WEEKLY_DAYS = 186;
 
 // 총누적 수익 계산 시작일 (정산 시트 처음부터 전부 포함되도록 충분히 이른 날짜)
 const ALL_START = "2000-01-01";
@@ -35,6 +39,7 @@ const GUIDE_TEXT =
   "📋 보고 메뉴\n" +
   "아래 버튼을 누르거나 명령어를 입력하세요.\n" +
   "날짜는 오늘 / 어제 / 11/13 / 2026-11-13 모두 가능해요.\n" +
+  "주차는 월~일 기준 (1일이 있는 주가 1주차)\n" +
   "\n" +
   "📊 광고비\n" +
   "/광고 → 오늘 (여성대출·가전공구·현금화·카드한도)\n" +
@@ -44,13 +49,16 @@ const GUIDE_TEXT =
   "/광고 11/16~11/18 → 기간 합계\n" +
   "/광고 7일 일별 → 날짜마다 한 줄 (최근 7일)\n" +
   "/광고 이번달 일별, /광고 11/1~11/15 일별\n" +
+  "/광고 주차별 → 이번 달 주차마다 한 줄\n" +
+  "/광고 10/1~11/30 주차별\n" +
   "\n" +
   "🧾 정산\n" +
-  "/정산 → 오늘 수입·지출·수익, 주차별 수익, 월 누적, 총누적\n" +
+  "/정산 → 오늘 수입·지출·수익, 월 누적, 총누적\n" +
   "/정산 어제, /정산 11/13 → 그 날\n" +
-  "/정산 이번달, /정산 7일 → 기간 합계 + 주차별 + 날짜별 + 총누적\n" +
+  "/정산 이번달, /정산 7일 → 기간 합계 + 날짜별 + 총누적\n" +
   "/정산 11/1~11/15 → 기간 합계\n" +
-  "※ 주차는 월~일 기준 (1일이 있는 주가 1주차)\n" +
+  "/정산 주차별 → 이번 달 주차별 수익\n" +
+  "/정산 10/1~11/30 주차별\n" +
   "※ [미결제]·[예상 매출]은 날짜와 상관없이 지금 기준\n" +
   "\n" +
   "💬 상담 현황\n" +
@@ -274,6 +282,12 @@ function weekSegments(from, to) {
   return segs;
 }
 
+// 주차 이름 (예: 11월 4주차 (11/16~11/22))
+function weekLabel(s) {
+  const days = s.from === s.to ? shortLabel(s.from) : `${shortLabel(s.from)}~${shortLabel(s.to)}`;
+  return `${s.month}월 ${s.week}주차 (${days})`;
+}
+
 // 수익 합계 (수입 - 지출)
 function profitOf(rows, toMan) {
   return rows.reduce((s, r) => {
@@ -281,25 +295,6 @@ function profitOf(rows, toMan) {
     if (r.type === "지출") return s - toMan(r);
     return s;
   }, 0);
-}
-
-// 주차별 수익 줄 (showMonth = 앞에 "11월"을 붙일지)
-function weekLines(rows, from, to, toMan, showMonth) {
-  const sums = {};
-  rows.forEach((r) => {
-    if (r.date < from || r.date > to) return;
-    const k = weekKey(r.date);
-    if (r.type === "수입") sums[k] = (sums[k] || 0) + toMan(r);
-    else if (r.type === "지출") sums[k] = (sums[k] || 0) - toMan(r);
-  });
-
-  return weekSegments(from, to)
-    .map((s) => {
-      const days = s.from === s.to ? shortLabel(s.from) : `${shortLabel(s.from)}~${shortLabel(s.to)}`;
-      const name = showMonth ? `${s.month}월 ${s.week}주차` : `${s.week}주차`;
-      return `${name} (${days}) ${man(sums[s.key] || 0)}`;
-    })
-    .join("\n");
 }
 
 // ===== 금액 표시 =====
@@ -587,14 +582,50 @@ async function handleAllAds(chatId, msgId, from, to) {
   await reply(chatId, text, msgId);
 }
 
-// 날짜별 광고비 (예: /광고 7일 일별, /광고 이번달 일별)
-async function handleAdsDaily(chatId, msgId, from, to) {
-  const days = daysBetween(from, to) + 1;
-  if (days > MAX_DAILY_DAYS) {
-    await reply(chatId, `일별 보고는 최대 ${MAX_DAILY_DAYS}일까지 볼 수 있어요. 기간을 줄여주세요.`, msgId);
-    return;
-  }
+// ----- 일별·주차별 광고 보고 공용 -----
 
+const AD_PARTS = [
+  { key: "loan", name: "여성대출" },
+  { key: "gajeon", name: "가전공구" },
+  { key: "cash", name: "현금화" },
+];
+
+function emptyAdSum() {
+  return {
+    loan: { spend: 0, count: 0 },
+    gajeon: { spend: 0, count: 0 },
+    cash: { spend: 0, count: 0 },
+  };
+}
+
+function addAdSum(sum, v) {
+  AD_PARTS.forEach((p) => {
+    sum[p.key].spend += v[p.key].spend;
+    sum[p.key].count += v[p.key].count;
+  });
+}
+
+// 한 줄: "라벨 합계 X만원 — 여성대출 X만원(n개) / ..."
+function adSumLine(label, v) {
+  const segs = AD_PARTS.map((p) => ({ name: p.name, spend: v[p.key].spend, count: v[p.key].count }))
+    .filter((s) => s.spend > 0 || s.count > 0);
+  if (!segs.length) return `${label} 광고 없음`;
+  const total = segs.reduce((s, x) => s + x.spend, 0);
+  return (
+    `${label} 합계 ${manShort(total)} — ` +
+    segs.map((s) => `${s.name} ${manShort(s.spend)}(${s.count}개)`).join(" / ")
+  );
+}
+
+function adTotalText(sum) {
+  const spend = AD_PARTS.reduce((s, p) => s + sum[p.key].spend, 0);
+  const count = AD_PARTS.reduce((s, p) => s + sum[p.key].count, 0);
+  return `[기간 합계] 광고비 ${won(spend)} · 디비 ${count}개`;
+}
+
+// 날짜별 광고비·디비 수 불러오기
+// dayOf(d) = { loan: {spend,count}, gajeon: {spend,count}, cash: {spend,count} }
+async function loadAdsByDay(from, to) {
   const errors = [];
   const liveOf = (list) => list.filter((a) => a.id && a.token);
   const safeDaily = async (acc) => {
@@ -625,39 +656,65 @@ async function handleAdsDaily(chatId, msgId, from, to) {
 
   const sumMaps = (maps, d) => maps.reduce((s, m) => s + (m[d] || 0), 0);
 
+  const dayOf = (d) => ({
+    loan: {
+      spend: sumMaps(loanMaps, d) + (d < CASH_START ? cMap[d] || 0 : 0),
+      count: loanLeads[d] || 0,
+    },
+    gajeon: { spend: sumMaps(gajeonMaps, d), count: gajeonLeads[d] || 0 },
+    cash: { spend: d >= CASH_START ? cMap[d] || 0 : 0, count: cashLeads[d] || 0 },
+  });
+
+  return { dayOf, errors };
+}
+
+// 날짜별 광고비 (예: /광고 7일 일별, /광고 이번달 일별) — 최신 날짜부터
+async function handleAdsDaily(chatId, msgId, from, to) {
+  if (daysBetween(from, to) + 1 > MAX_DAILY_DAYS) {
+    await reply(chatId, `일별 보고는 최대 ${MAX_DAILY_DAYS}일까지 볼 수 있어요. 기간을 줄여주세요.`, msgId);
+    return;
+  }
+
+  const { dayOf, errors } = await loadAdsByDay(from, to);
+  const total = emptyAdSum();
   const lines = [];
-  let totalSpend = 0;
-  let totalLeads = 0;
 
   for (let d = to; d >= from; d = addDays(d, -1)) {
-    const loanSpend = sumMaps(loanMaps, d) + (d < CASH_START ? cMap[d] || 0 : 0);
-    const cashSpend = d >= CASH_START ? cMap[d] || 0 : 0;
-    const gajeonSpend = sumMaps(gajeonMaps, d);
-
-    const segs = [
-      { name: "여성대출", spend: loanSpend, count: loanLeads[d] || 0 },
-      { name: "가전공구", spend: gajeonSpend, count: gajeonLeads[d] || 0 },
-      { name: "현금화", spend: cashSpend, count: cashLeads[d] || 0 },
-    ].filter((s) => s.spend > 0 || s.count > 0);
-
-    const daySpend = loanSpend + gajeonSpend + cashSpend;
-    totalSpend += daySpend;
-    totalLeads += segs.reduce((s, x) => s + x.count, 0);
-
-    if (!segs.length) {
-      lines.push(`${shortLabel(d)} 광고 없음`);
-    } else {
-      lines.push(
-        `${shortLabel(d)} 합계 ${manShort(daySpend)} — ` +
-          segs.map((s) => `${s.name} ${manShort(s.spend)}(${s.count}개)`).join(" / ")
-      );
-    }
+    const v = dayOf(d);
+    addAdSum(total, v);
+    lines.push(adSumLine(shortLabel(d), v));
   }
 
   let text =
     `📊 광고 일별 (${rangeSuffix(from, to)})\n\n` +
     lines.join("\n") +
-    `\n\n[기간 합계] 광고비 ${won(totalSpend)} · 디비 ${totalLeads}개`;
+    `\n\n${adTotalText(total)}`;
+
+  if (errors.length) text += `\n\n⚠️ ${errors.join("\n⚠️ ")}`;
+  await replyLong(chatId, text, msgId);
+}
+
+// 주차별 광고비 (예: /광고 주차별, /광고 10/1~11/30 주차별) — 1주차부터
+async function handleAdsWeekly(chatId, msgId, from, to) {
+  if (daysBetween(from, to) + 1 > MAX_WEEKLY_DAYS) {
+    await reply(chatId, `주차별 보고는 최대 ${MAX_WEEKLY_DAYS}일까지 볼 수 있어요. 기간을 줄여주세요.`, msgId);
+    return;
+  }
+
+  const { dayOf, errors } = await loadAdsByDay(from, to);
+  const total = emptyAdSum();
+
+  const lines = weekSegments(from, to).map((s) => {
+    const sum = emptyAdSum();
+    for (let d = s.from; d <= s.to; d = addDays(d, 1)) addAdSum(sum, dayOf(d));
+    addAdSum(total, sum);
+    return adSumLine(weekLabel(s), sum);
+  });
+
+  let text =
+    `📊 광고 주차별 (${rangeSuffix(from, to)})\n\n` +
+    lines.join("\n") +
+    `\n\n${adTotalText(total)}`;
 
   if (errors.length) text += `\n\n⚠️ ${errors.join("\n⚠️ ")}`;
   await replyLong(chatId, text, msgId);
@@ -720,7 +777,25 @@ async function handleConsultCash(chatId, msgId, date) {
   await consultReport(chatId, msgId, date, "cash_leads", "💰 상담 현황(현금화)");
 }
 
-// 하루 정산 (+ 이번 달 주차별 수익, 월 누적, 총누적)
+// tr 금액을 만원으로 바꿀 준비 (tr 줄이 있을 때만 환율 조회)
+async function makeToMan(rowsList) {
+  let manPerTr = null;
+  let rateError = "";
+  if (rowsList.some((rows) => rows.some((r) => r.unit === "tr"))) {
+    try {
+      manPerTr = await getManPerTr();
+    } catch (e) {
+      rateError = e.message;
+    }
+  }
+  const toMan = (r) => {
+    if (r.unit === "tr") return manPerTr === null ? 0 : r.amount * manPerTr;
+    return r.amount;
+  };
+  return { toMan, manPerTr, rateError };
+}
+
+// 하루 정산 (+ 월 누적, 총누적)
 async function handleSettle(chatId, msgId, date) {
   const monthStart = date.slice(0, 8) + "01";
   const monthNum = Number(date.slice(5, 7));
@@ -730,20 +805,7 @@ async function handleSettle(chatId, msgId, date) {
   const all = allRows.filter((r) => r.date >= monthStart); // 이번 달
   const rows = all.filter((r) => r.date === date);         // 그 날
 
-  let manPerTr = null;
-  let rateError = "";
-  if (allRows.some((r) => r.unit === "tr") || expected.some((r) => r.unit === "tr")) {
-    try {
-      manPerTr = await getManPerTr();
-    } catch (e) {
-      rateError = e.message;
-    }
-  }
-
-  const toMan = (r) => {
-    if (r.unit === "tr") return manPerTr === null ? 0 : r.amount * manPerTr;
-    return r.amount;
-  };
+  const { toMan, manPerTr, rateError } = await makeToMan([allRows, expected]);
 
   const amountText = (r) => {
     if (r.unit === "tr") {
@@ -765,9 +827,6 @@ async function handleSettle(chatId, msgId, date) {
   const incomeTotal = income.reduce((s, r) => s + toMan(r), 0);
   const expenseTotal = expense.reduce((s, r) => s + toMan(r), 0);
 
-  const monthProfit = profitOf(all, toMan);
-  const totalProfit = profitOf(allRows, toMan);
-
   let text = `* ${shortLabel(date)}\n\n`;
 
   if (!rows.length) {
@@ -780,9 +839,8 @@ async function handleSettle(chatId, msgId, date) {
     text += `\n\n<b>오늘 수익 ${man(incomeTotal - expenseTotal)}</b>`;
   }
 
-  text += `\n\n[${monthNum}월 주차별 수익]\n${weekLines(all, monthStart, date, toMan, false)}`;
-  text += `\n\n<b>${monthNum}월 누적 ${man(monthProfit)}</b>`;
-  text += `\n<b>총누적 수익 ${man(totalProfit)}</b>`;
+  text += `\n\n<b>${monthNum}월 누적 ${man(profitOf(all, toMan))}</b>`;
+  text += `\n<b>총누적 수익 ${man(profitOf(allRows, toMan))}</b>`;
 
   const byDate = (a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
   const today = kstToday();
@@ -826,20 +884,7 @@ async function handleSettleRange(chatId, msgId, from, to) {
   const { rows: allRows, expected } = await getSettle(ALL_START, to);
   const rows = allRows.filter((r) => r.date >= from); // 기간 안
 
-  let manPerTr = null;
-  let rateError = "";
-  if (allRows.some((r) => r.unit === "tr") || expected.some((r) => r.unit === "tr")) {
-    try {
-      manPerTr = await getManPerTr();
-    } catch (e) {
-      rateError = e.message;
-    }
-  }
-
-  const toMan = (r) => {
-    if (r.unit === "tr") return manPerTr === null ? 0 : r.amount * manPerTr;
-    return r.amount;
-  };
+  const { toMan, rateError } = await makeToMan([allRows, expected]);
 
   const income = rows.filter((r) => r.type === "수입");
   const expense = rows.filter((r) => r.type === "지출");
@@ -854,9 +899,6 @@ async function handleSettleRange(chatId, msgId, from, to) {
     text += `[수입] ${income.length}건 ${man(incomeTotal)}\n`;
     text += `[지출] ${expense.length}건 ${man(expenseTotal)}\n\n`;
     text += `<b>기간 수익 ${man(incomeTotal - expenseTotal)}</b>`;
-
-    // 주차별
-    text += `\n\n[주차별 수익]\n${weekLines(rows, from, to, toMan, true)}`;
 
     // 날짜별
     const days = {};
@@ -885,6 +927,39 @@ async function handleSettleRange(chatId, msgId, from, to) {
   if (planned.length) {
     text += `\n[예상 매출 현재] ${planned.length}건 ${man(planned.reduce((s, r) => s + toMan(r), 0))}`;
   }
+
+  if (rateError) {
+    text += `\n\n⚠️ ${esc(rateError)} — tr 금액은 합계에서 빠졌습니다.`;
+  }
+
+  await replyLong(chatId, text, msgId, true);
+}
+
+// 주차별 정산 (예: /정산 주차별, /정산 10/1~11/30 주차별)
+async function handleSettleWeekly(chatId, msgId, from, to) {
+  const { rows: allRows } = await getSettle(ALL_START, to);
+  const rows = allRows.filter((r) => r.date >= from); // 기간 안
+
+  const { toMan, rateError } = await makeToMan([allRows]);
+
+  const sums = {};
+  rows.forEach((r) => {
+    const k = weekKey(r.date);
+    if (!sums[k]) sums[k] = { inc: 0, exp: 0 };
+    if (r.type === "수입") sums[k].inc += toMan(r);
+    else if (r.type === "지출") sums[k].exp += toMan(r);
+  });
+
+  const lines = weekSegments(from, to).map((s) => {
+    const v = sums[s.key] || { inc: 0, exp: 0 };
+    return `${weekLabel(s)} 수입 ${man(v.inc)} · 지출 ${man(v.exp)} → ${man(v.inc - v.exp)}`;
+  });
+
+  let text =
+    `* ${rangeSuffix(from, to)} 주차별 정산\n\n` +
+    lines.join("\n") +
+    `\n\n<b>기간 수익 ${man(profitOf(rows, toMan))}</b>` +
+    `\n<b>총누적 수익 ${man(profitOf(allRows, toMan))}</b>`;
 
   if (rateError) {
     text += `\n\n⚠️ ${esc(rateError)} — tr 금액은 합계에서 빠졌습니다.`;
@@ -992,37 +1067,46 @@ async function runAdsReport(chatId, msgId, handler, arg) {
   await handler(chatId, msgId, r.from, r.to);
 }
 
-// 보고 방 /광고: "일별"이 붙으면 날짜별, 아니면 기간 합계
+// 보고 방 /광고: "주차별" → 주차별, "일별" → 날짜별, 없으면 기간 합계
+// 기간을 안 쓰면 주차별은 이번 달, 일별은 최근 7일
 async function runAllAdsReport(chatId, msgId, arg) {
+  const weekly = /주차별/.test(arg);
   const daily = /일별/.test(arg);
-  const cleaned = arg.replace(/일별/g, "").trim();
-  const range = daily && !cleaned ? "7일" : cleaned;
+  const cleaned = arg.replace(/주차별|일별/g, "").trim();
+  const range = cleaned || (weekly ? "이번달" : daily ? "7일" : "");
 
   const r = parseRangeArg(range);
   if (!r) {
     await reply(
       chatId,
-      "기간 형식을 확인해주세요.\n예: 3일, 11/16~11/18, 이번달, 어제, 11/13\n날짜별: 7일 일별, 이번달 일별",
+      "기간 형식을 확인해주세요.\n예: 3일, 11/16~11/18, 이번달, 어제, 11/13\n" +
+        "날짜별: 7일 일별, 이번달 일별\n주차별: 주차별, 10/1~11/30 주차별",
       msgId
     );
     return;
   }
-  if (daily) await handleAdsDaily(chatId, msgId, r.from, r.to);
+  if (weekly) await handleAdsWeekly(chatId, msgId, r.from, r.to);
+  else if (daily) await handleAdsDaily(chatId, msgId, r.from, r.to);
   else await handleAllAds(chatId, msgId, r.from, r.to);
 }
 
-// 정산: 하루면 하루 보고, 기간이면 기간 합계
+// 정산: "주차별" → 주차별 (기간 없으면 이번 달), 하루면 하루 보고, 기간이면 기간 합계
 async function runSettleReport(chatId, msgId, arg) {
-  const r = parseRangeArg(arg);
+  const weekly = /주차별/.test(arg);
+  const cleaned = arg.replace(/주차별/g, "").trim();
+  const range = weekly && !cleaned ? "이번달" : cleaned;
+
+  const r = parseRangeArg(range);
   if (!r) {
     await reply(
       chatId,
-      "날짜 형식을 확인해주세요.\n예: /정산 11/13, /정산 이번달, /정산 7일, /정산 11/1~11/15",
+      "날짜 형식을 확인해주세요.\n예: /정산 11/13, /정산 이번달, /정산 7일, /정산 11/1~11/15, /정산 주차별",
       msgId
     );
     return;
   }
-  if (r.from === r.to) await handleSettle(chatId, msgId, r.from);
+  if (weekly) await handleSettleWeekly(chatId, msgId, r.from, r.to);
+  else if (r.from === r.to) await handleSettle(chatId, msgId, r.from);
   else await handleSettleRange(chatId, msgId, r.from, r.to);
 }
 
