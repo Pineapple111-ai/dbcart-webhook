@@ -981,8 +981,10 @@ async function handleSettleRange(chatId, msgId, from, to) {
 
 // ===== 송금 정산 (계좌주별 2%) =====
 
+// 송금 금액은 tr(100만동) 단위로 표시, 소수 2자리까지 (예: 1.6tr, 50.12tr)
 function dong(n) {
-  return `${Math.round(n).toLocaleString("en-US")}동`;
+  const tr = Number((n / 1000000).toFixed(2));
+  return `${tr.toLocaleString("en-US", { maximumFractionDigits: 2 })}tr`;
 }
 
 function wonText(n) {
@@ -1054,7 +1056,7 @@ async function handleRemit(chatId, msgId, date) {
         const fee = s ? s.fee : 0;
         feeTotal += fee;
         const accLines = Object.keys(g.byAcc)
-          .map((a) => ` - ${a} ${g.byAcc[a].toLocaleString("en-US")}`)
+          .map((a) => ` - ${a} ${dong(g.byAcc[a])}`)
           .join("\n");
         return (
           `[${g.owner}] ${g.count}건 ${dong(g.total)}\n` +
