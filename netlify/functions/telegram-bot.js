@@ -1,5 +1,5 @@
 // 디비알림봇 명령어 처리
-// - 보고 방: /광고(기간·일별 가능), /상담(대출), /상담가전, /상담현금화, /정산 (하루 또는 기간), /잔액, /환율, /송금 (하루 또는 기간), /메뉴 (+ 버튼)
+// - 보고 방: /광고(기간·일별 가능), /상담(대출), /상담가전, /상담현금화, /정산 (하루 또는 기간), /잔액, /환율, /송금 (하루 또는 기간), /오다 (대출 고객 납부 내역), /메뉴 (+ 버튼)
 // - 디비 (여성대출) 방: /삭제, /보고 (기간 가능)
 // - 디비 (가전공구) 방: /삭제, /보고 (기간 가능), /상담 (+ 날짜)
 // - DB (현금화) 방: /삭제, /보고 (기간 가능), /상담 (+ 날짜)
@@ -32,6 +32,7 @@ const BTN_SETTLE = "🧾 정산";
 const BTN_CARD = "💳 잔액";
 const BTN_RATE = "💱 환율";
 const BTN_REMIT = "💸 송금";
+const BTN_ODA = "📒 오다";
 
 // /메뉴를 입력하면 고정되는 안내문 (명령어 전체 + 예시)
 const GUIDE_TEXT =
@@ -65,6 +66,9 @@ const GUIDE_TEXT =
   "/송금 어제, /송금 12/3 → 그 날\n" +
   "/송금 이번달, /송금 7일, /송금 12/1~12/5 → 기간 합계 + 날짜별\n" +
   "※ [밀린 미지급]은 날짜와 상관없이 지금 기준\n" +
+  "\n" +
+  "📒 대출 고객 납부 내역\n" +
+  "/오다 → 납부 기록이 있는 고객 전부, 지금까지 납부 내역 (최근 납부 고객부터)\n" +
   "\n" +
   "💬 상담 현황\n" +
   "/상담 → 여성대출 오늘 (/상담 어제, /상담 11/13)\n" +
@@ -119,7 +123,7 @@ const REPLY_KEYBOARD = {
   keyboard: [
     [{ text: BTN_ADS }, { text: BTN_SETTLE }],
     [{ text: BTN_CARD }, { text: BTN_RATE }],
-    [{ text: BTN_REMIT }],
+    [{ text: BTN_REMIT }, { text: BTN_ODA }],
   ],
   resize_keyboard: true,
   is_persistent: true,
@@ -136,7 +140,10 @@ const INLINE_MENU = {
       { text: BTN_CARD, callback_data: "card" },
       { text: BTN_RATE, callback_data: "rate" },
     ],
-    [{ text: BTN_REMIT, callback_data: "remit" }],
+    [
+      { text: BTN_REMIT, callback_data: "remit" },
+      { text: BTN_ODA, callback_data: "oda" },
+    ],
   ],
 };
 
@@ -388,6 +395,17 @@ async function getRemit(from, to) {
   const json = await res.json();
   if (json.error) throw new Error("송금 시트: " + json.error);
   return { logs: json.logs || [], sums: json.sums || [], unpaid: json.unpaid || [] };
+}
+
+// 대출 고객 납부 내역 조회 (보고용시트 웹앱, type=oda):
+// customers = 납부 기록이 있는 고객 전부 [{ name, phone, total, payments: [{ doc, round, amount, date, memo }] }]
+async function getOda() {
+  const url =
+    `${process.env.SETTLE_URL}?key=${encodeURIComponent(process.env.SETTLE_KEY)}&type=oda`;
+  const res = await fetch(url, { redirect: "follow" });
+  const json = await res.json();
+  if (json.error) throw new Error("고객관리 시트: " + json.error);
+  return { customers: json.customers || [] };
 }
 
 // ===== 환율 =====
@@ -1146,6 +1164,54 @@ async function runRemitReport(chatId, msgId, arg) {
   else await handleRemitRange(chatId, msgId, r.from, r.to);
 }
 
+// ===== 대출 고객 납부 내역 (/오다) =====
+
+// 납부 금액 표시: 만원 단위로 딱 떨어지면 "30만원", 아니면 "123,450원"
+function payText(n) {
+  const v = Math.round(n);
+  if (v % 10000 === 0) return `${(v / 10000).toLocaleString("ko-KR")}만원`;
+  return `${v.toLocaleString("ko-KR")}원`;
+}
+
+// 납부일 표시: 2026-12-05 → 12/5 (다른 형식이면 그대로)
+function payDate(d) {
+  const m = String(d || "").match(/^(\d{4})\D+(\d{1,2})\D+(\d{1,2})/);
+  return m ? `${Number(m[2])}/${Number(m[3])}` : String(d || "");
+}
+
+// 납부 기록이 있는 고객 전부, 지금까지 납부 내역 (최근 납부 고객부터)
+async function handleOda(chatId, msgId) {
+  const { customers } = await getOda();
+
+  let text = `📒 대출 고객 납부 내역 (${titleSuffix(kstToday())})\n\n`;
+
+  if (!customers.length) {
+    text += "납부 기록이 있는 고객이 없습니다.";
+  } else {
+    let total = 0;
+    let count = 0;
+
+    text += customers
+      .map((c) => {
+        total += c.total;
+        count += c.payments.length;
+        const head = `[${c.name}]${c.phone ? " " + c.phone : ""} · 총 ${payText(c.total)}`;
+        const lines = c.payments.map((p) => {
+          let t = ` - ${p.doc} ${p.round} ${payText(p.amount)}`;
+          if (p.date) t += ` (${payDate(p.date)})`;
+          if (p.memo) t += ` ${p.memo}`;
+          return t;
+        });
+        return `${head}\n${lines.join("\n")}`;
+      })
+      .join("\n\n");
+
+    text += `\n\n합계 ${customers.length}명 · ${count}건 · ${payText(total)}`;
+  }
+
+  await replyLong(chatId, text, msgId);
+}
+
 // /메뉴: 입력창 버튼 + 명령어 전체 안내문(고정)
 async function handleMenu(chatId, msgId) {
   if (useKeyboard) {
@@ -1216,6 +1282,7 @@ async function handleButton(cq) {
     else if (cq.data === "card") await handleCard(chatId, null);
     else if (cq.data === "rate") await handleRate(chatId, null, "");
     else if (cq.data === "remit") await handleRemit(chatId, null, today);
+    else if (cq.data === "oda") await handleOda(chatId, null);
     // 예전 고정 메시지의 상담 버튼도 계속 작동
     else if (cq.data === "consult") await handleConsult(chatId, null, today);
     else if (cq.data === "consult_g") await handleConsultGajeon(chatId, null, today);
@@ -1329,12 +1396,14 @@ exports.handler = async (event) => {
       else if (cmd === "/잔액") await handleCard(chatId, id);
       else if (cmd === "/환율") await handleRate(chatId, id, arg);
       else if (cmd === "/송금") await runRemitReport(chatId, id, arg);
+      else if (cmd === "/오다") await handleOda(chatId, id);
       else if (cmd === "/메뉴" || cmd === "/start") await handleMenu(chatId, id);
       else if (text === BTN_ADS) await handleAllAds(chatId, id, today, today);
       else if (text === BTN_SETTLE) await handleSettle(chatId, id, today);
       else if (text === BTN_CARD) await handleCard(chatId, id);
       else if (text === BTN_RATE) await handleRate(chatId, id, "");
       else if (text === BTN_REMIT) await handleRemit(chatId, id, today);
+      else if (text === BTN_ODA) await handleOda(chatId, id);
       // 예전 입력창 버튼이 남아 있어도 작동
       else if (text === BTN_CONSULT) await handleConsult(chatId, id, today);
       else if (text === BTN_CONSULT_G) await handleConsultGajeon(chatId, id, today);
