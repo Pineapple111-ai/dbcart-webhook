@@ -1166,11 +1166,10 @@ async function runRemitReport(chatId, msgId, arg) {
 
 // ===== 대출 고객 납부 내역 (/오다) =====
 
-// 납부 금액 표시: 만원 단위로 딱 떨어지면 "30만원", 아니면 "123,450원"
+// 납부 금액 표시: 만원 단위 (예: 300,000 → 30만원, 375,000 → 37.5만원, 1,234,500 → 123.45만원)
 function payText(n) {
-  const v = Math.round(n);
-  if (v % 10000 === 0) return `${(v / 10000).toLocaleString("ko-KR")}만원`;
-  return `${v.toLocaleString("ko-KR")}원`;
+  const m = Math.round(n) / 10000;
+  return `${m.toLocaleString("ko-KR", { maximumFractionDigits: 4 })}만원`;
 }
 
 // 납부일 표시: 2026-12-05 → 12/5 (다른 형식이면 그대로)
