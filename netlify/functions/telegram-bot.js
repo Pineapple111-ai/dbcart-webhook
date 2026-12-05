@@ -367,32 +367,68 @@ async function getSettle(from, to) {
 }
 
 // ===== 환율 =====
-// 1순위: 네이버 환율 목록의 하나은행 매매기준율 (베트남 VND 100동 기준)
+// 1순위: 네이버의 하나은행 매매기준율 (베트남 VND 100동 기준) — 주소 3곳을 동시에 시도, 앞 순서 우선
 // 2순위: 네이버에서 못 읽으면 open.er-api.com 국제 시세
 
+const NAVER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+
+// JSON 안의 "closePrice" 값 읽기
+function pickClosePrice(text) {
+  const m = text.match(/"closePrice"\s*:\s*"?([\d,]+(?:\.\d+)?)/);
+  return m ? Number(m[1].replace(/,/g, "")) : NaN;
+}
+
+// PC 화면의 큰 숫자(no_today) 읽기: <span class="no5">5</span><span class="jum">.</span>...
+function pickNoToday(html) {
+  const i = html.indexOf("no_today");
+  if (i < 0) return NaN;
+  const end = html.indexOf("</p>", i);
+  const part = html.slice(i, end > i ? end : i + 1000);
+  let s = "";
+  for (const m of part.matchAll(/class="(?:no(\d)|(jum))"/g)) s += m[1] !== undefined ? m[1] : ".";
+  return s ? Number(s) : NaN;
+}
+
+const NAVER_SOURCES = [
+  {
+    name: "모바일",
+    url: "https://m.stock.naver.com/front-api/marketIndex/productDetail?category=exchange&reutersCode=FX_VNDKRW",
+    pick: pickClosePrice,
+  },
+  {
+    name: "API",
+    url: "https://api.stock.naver.com/marketindex/exchange/FX_VNDKRW",
+    pick: pickClosePrice,
+  },
+  {
+    name: "PC",
+    url: "https://finance.naver.com/marketindex/exchangeDetail.naver?marketindexCd=FX_VNDKRW",
+    pick: pickNoToday,
+  },
+];
+
+async function tryNaverSource(s) {
+  try {
+    const res = await fetch(s.url, {
+      headers: { "User-Agent": NAVER_UA, Referer: "https://m.stock.naver.com/" },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) throw new Error("응답 " + res.status);
+    const v = s.pick(await res.text());
+    if (!(v > 1 && v < 20)) throw new Error("값 못 찾음");
+    return { ok: true, value: v, name: s.name };
+  } catch (e) {
+    const why = e.name === "TimeoutError" ? "시간초과" : e.message;
+    return { ok: false, why: `${s.name} ${why}` };
+  }
+}
+
 async function getNaverRate() {
-  const res = await fetch("https://finance.naver.com/marketindex/exchangeList.naver", {
-    headers: {
-      "User-Agent":
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
-    },
-    signal: AbortSignal.timeout(4000),
-  });
-  if (!res.ok) throw new Error("네이버 응답 " + res.status);
-  const html = await res.text();
-
-  const i = html.indexOf("FX_VNDKRW");
-  if (i < 0) throw new Error("네이버에서 베트남 환율을 찾지 못함");
-  const end = html.indexOf("</tr>", i);
-  const row = html.slice(i, end > i ? end : i + 2000);
-
-  // 이 줄의 숫자 칸들: 매매기준율, 현찰 살때, 현찰 팔때, 송금 보낼때, 송금 받을때 ...
-  const nums = [...row.matchAll(/<td[^>]*>\s*([\d,]+(?:\.\d+)?)\s*<\/td>/g)].map((m) =>
-    Number(m[1].replace(/,/g, ""))
-  );
-  const per100 = nums[0];
-  if (!(per100 > 1 && per100 < 20)) throw new Error("네이버 환율 값이 이상함");
-  return per100;
+  const results = await Promise.all(NAVER_SOURCES.map(tryNaverSource));
+  const hit = results.find((r) => r.ok);
+  if (hit) return hit;
+  throw new Error(results.map((r) => r.why).join(" / "));
 }
 
 async function getOpenRate() {
@@ -408,8 +444,13 @@ async function getOpenRate() {
 // per100 = 100동이 몇 원인지, manPerTr = 1tr(100만동)이 몇 만원인지 (두 값은 같은 숫자)
 async function getRate() {
   try {
-    const per100 = await getNaverRate();
-    return { per100, manPerTr: per100, source: "하나은행 매매기준율 (네이버)", warn: "" };
+    const hit = await getNaverRate();
+    return {
+      per100: hit.value,
+      manPerTr: hit.value,
+      source: `하나은행 매매기준율 (네이버 ${hit.name})`,
+      warn: "",
+    };
   } catch (e) {
     const per100 = await getOpenRate();
     return {
