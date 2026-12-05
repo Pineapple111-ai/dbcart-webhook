@@ -1,6 +1,5 @@
 // 디비알림봇 명령어 처리
-// - 보고 방: /광고(기간·일별·주차별 가능), /상담(대출), /상담가전, /상담현금화,
-//            /정산 (하루·기간·주차별, 월 누적·총누적 포함), /잔액, /메뉴 (+ 버튼)
+// - 보고 방: /광고(기간·일별 가능), /상담(대출), /상담가전, /상담현금화, /정산 (하루 또는 기간), /잔액, /환율, /메뉴 (+ 버튼)
 // - 디비 (여성대출) 방: /삭제, /보고 (기간 가능)
 // - 디비 (가전공구) 방: /삭제, /보고 (기간 가능), /상담 (+ 날짜)
 // - DB (현금화) 방: /삭제, /보고 (기간 가능), /상담 (+ 날짜)
@@ -9,17 +8,15 @@ const REPORT_CHAT = "-5391256412"; // 보고 방
 const GAJEON_CHAT = "-5235472796"; // 디비 (가전공구) 방
 const CASH_CHAT = "-5498536819";   // DB (현금화) 방
 
+// 보고 방 광고 보고에 보일 사업 (광고를 다시 시작하면 true로 바꾸기)
+const SHOW_GAJEON = false;
+const SHOW_CASH = false;
+
 // 계정 C 광고비 기준일: 이 날짜부터는 현금화, 전날까지는 여성대출로 계산
 const CASH_START = "2026-11-21";
 
 // 일별 보고 최대 일수
 const MAX_DAILY_DAYS = 62;
-
-// 주차별 광고 보고 최대 일수 (약 6개월)
-const MAX_WEEKLY_DAYS = 186;
-
-// 총누적 수익 계산 시작일 (정산 시트 처음부터 전부 포함되도록 충분히 이른 날짜)
-const ALL_START = "2000-01-01";
 
 // 버튼 방식
 // "both"     = 입력창 아래 버튼(A) + 고정 메시지 버튼(B)
@@ -33,38 +30,37 @@ const BTN_CONSULT_G = "🛒 상담(가전)";
 const BTN_CONSULT_C = "💰 상담(현금화)";
 const BTN_SETTLE = "🧾 정산";
 const BTN_CARD = "💳 잔액";
+const BTN_RATE = "💱 환율";
 
 // /메뉴를 입력하면 고정되는 안내문 (명령어 전체 + 예시)
 const GUIDE_TEXT =
   "📋 보고 메뉴\n" +
   "아래 버튼을 누르거나 명령어를 입력하세요.\n" +
   "날짜는 오늘 / 어제 / 11/13 / 2026-11-13 모두 가능해요.\n" +
-  "주차는 월~일 기준 (1일이 있는 주가 1주차)\n" +
   "\n" +
   "📊 광고비\n" +
-  "/광고 → 오늘 (여성대출·가전공구·현금화·카드한도)\n" +
+  "/광고 → 오늘 (여성대출·카드한도)\n" +
   "/광고 어제\n" +
   "/광고 3일 → 최근 3일 합계\n" +
   "/광고 이번달 → 1일부터 오늘까지\n" +
   "/광고 11/16~11/18 → 기간 합계\n" +
   "/광고 7일 일별 → 날짜마다 한 줄 (최근 7일)\n" +
   "/광고 이번달 일별, /광고 11/1~11/15 일별\n" +
-  "/광고 주차별 → 이번 달 주차마다 한 줄\n" +
-  "/광고 10/1~11/30 주차별\n" +
   "\n" +
   "🧾 정산\n" +
-  "/정산 → 오늘 수입·지출·수익, 월 누적, 총누적\n" +
+  "/정산 → 오늘 수입·지출·수익, 월 누적\n" +
   "/정산 어제, /정산 11/13 → 그 날\n" +
-  "/정산 이번달, /정산 7일 → 기간 합계 + 날짜별 + 총누적\n" +
+  "/정산 이번달, /정산 7일 → 기간 합계 + 날짜별\n" +
   "/정산 11/1~11/15 → 기간 합계\n" +
-  "/정산 주차별 → 이번 달 주차별 수익\n" +
-  "/정산 10/1~11/30 주차별\n" +
   "※ [미결제]·[예상 매출]은 날짜와 상관없이 지금 기준\n" +
+  "※ tr 금액은 하나은행 매매기준율(네이버)로 계산\n" +
+  "\n" +
+  "💱 환율\n" +
+  "/환율 → 하나은행 매매기준율 (네이버 기준)\n" +
+  "/환율 15 → 15tr이 몇 만원인지\n" +
   "\n" +
   "💬 상담 현황\n" +
-  "/상담 → 여성대출 오늘\n" +
-  "/상담가전 어제 → 가전공구\n" +
-  "/상담현금화 11/22 → 현금화\n" +
+  "/상담 → 여성대출 오늘 (/상담 어제, /상담 11/13)\n" +
   "\n" +
   "💳 카드 남은 한도\n" +
   "/잔액\n" +
@@ -72,9 +68,8 @@ const GUIDE_TEXT =
   "📝 시트 사용 (예상,미결제 탭)\n" +
   "처리 칸 비움 = 예상, 미결제 = 입금 전, 완료 = 정산 수입에 오늘 날짜로 자동 추가\n" +
   "\n" +
-  "🛠 디비 방 (여성대출·가전공구·현금화 각 방)\n" +
+  "🛠 디비 방 (여성대출)\n" +
   "/보고, /보고 3일, /보고 이번달 → 그 방 광고 보고\n" +
-  "/상담 어제 → 가전공구·현금화 방 상담 현황\n" +
   "디비 알림에 답장으로 /삭제 → 개수에서 제외\n" +
   "\n" +
   "🔔 자동 알림\n" +
@@ -112,8 +107,8 @@ const usePinned = BUTTON_MODE === "pinned" || BUTTON_MODE === "both";
 // A: 입력창 아래 버튼
 const REPLY_KEYBOARD = {
   keyboard: [
-    [{ text: BTN_ADS }, { text: BTN_SETTLE }, { text: BTN_CARD }],
-    [{ text: BTN_CONSULT }, { text: BTN_CONSULT_G }, { text: BTN_CONSULT_C }],
+    [{ text: BTN_ADS }, { text: BTN_SETTLE }],
+    [{ text: BTN_CARD }, { text: BTN_RATE }],
   ],
   resize_keyboard: true,
   is_persistent: true,
@@ -125,12 +120,10 @@ const INLINE_MENU = {
     [
       { text: BTN_ADS, callback_data: "ads" },
       { text: BTN_SETTLE, callback_data: "settle" },
-      { text: BTN_CARD, callback_data: "card" },
     ],
     [
-      { text: BTN_CONSULT, callback_data: "consult" },
-      { text: BTN_CONSULT_G, callback_data: "consult_g" },
-      { text: BTN_CONSULT_C, callback_data: "consult_c" },
+      { text: BTN_CARD, callback_data: "card" },
+      { text: BTN_RATE, callback_data: "rate" },
     ],
   ],
 };
@@ -251,52 +244,6 @@ function rangeSuffix(from, to) {
   return t;
 }
 
-// ===== 주차 (월~일 달력 주, 1일이 있는 주가 1주차, 달이 바뀌면 끊음) =====
-
-// 월요일=0 … 일요일=6
-function weekdayMon(date) {
-  return (new Date(date + "T00:00:00Z").getUTCDay() + 6) % 7;
-}
-
-// 그 달의 몇 주차인지
-function weekOfMonth(date) {
-  const first = date.slice(0, 8) + "01";
-  const day = Number(date.slice(8, 10));
-  return Math.floor((day - 1 + weekdayMon(first)) / 7) + 1;
-}
-
-// 주차 구분용 키 (예: 2026-11-5)
-function weekKey(date) {
-  return `${date.slice(0, 7)}-${weekOfMonth(date)}`;
-}
-
-// 기간을 주차별 구간으로 나누기
-function weekSegments(from, to) {
-  const segs = [];
-  for (let d = from; d <= to; d = addDays(d, 1)) {
-    const key = weekKey(d);
-    const last = segs[segs.length - 1];
-    if (last && last.key === key) last.to = d;
-    else segs.push({ key, month: Number(d.slice(5, 7)), week: weekOfMonth(d), from: d, to: d });
-  }
-  return segs;
-}
-
-// 주차 이름 (예: 11월 4주차 (11/16~11/22))
-function weekLabel(s) {
-  const days = s.from === s.to ? shortLabel(s.from) : `${shortLabel(s.from)}~${shortLabel(s.to)}`;
-  return `${s.month}월 ${s.week}주차 (${days})`;
-}
-
-// 수익 합계 (수입 - 지출)
-function profitOf(rows, toMan) {
-  return rows.reduce((s, r) => {
-    if (r.type === "수입") return s + toMan(r);
-    if (r.type === "지출") return s - toMan(r);
-    return s;
-  }, 0);
-}
-
 // ===== 금액 표시 =====
 
 function won(n) {
@@ -311,6 +258,12 @@ function man(n) {
 // 광고비 짧게 (소수 1자리 만원)
 function manShort(n) {
   return `${(n / 10000).toFixed(1).replace(/\.0$/, "")}만원`;
+}
+
+// 환율 화면용: 만원 소수 2자리 + 원 (예: 5.07만원 (50,700원))
+function manWon(m) {
+  const manText = Number(m.toFixed(2)).toLocaleString("ko-KR", { maximumFractionDigits: 2 });
+  return `${manText}만원 (${Math.round(m * 10000).toLocaleString("ko-KR")}원)`;
 }
 
 function trText(vnd) {
@@ -413,12 +366,65 @@ async function getSettle(from, to) {
   return { rows: json.rows || [], expected: json.expected || [] };
 }
 
-async function getManPerTr() {
-  const res = await fetch("https://open.er-api.com/v6/latest/VND");
+// ===== 환율 =====
+// 1순위: 네이버 환율 목록의 하나은행 매매기준율 (베트남 VND 100동 기준)
+// 2순위: 네이버에서 못 읽으면 open.er-api.com 국제 시세
+
+async function getNaverRate() {
+  const res = await fetch("https://finance.naver.com/marketindex/exchangeList.naver", {
+    headers: {
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+    },
+    signal: AbortSignal.timeout(4000),
+  });
+  if (!res.ok) throw new Error("네이버 응답 " + res.status);
+  const html = await res.text();
+
+  const i = html.indexOf("FX_VNDKRW");
+  if (i < 0) throw new Error("네이버에서 베트남 환율을 찾지 못함");
+  const end = html.indexOf("</tr>", i);
+  const row = html.slice(i, end > i ? end : i + 2000);
+
+  // 이 줄의 숫자 칸들: 매매기준율, 현찰 살때, 현찰 팔때, 송금 보낼때, 송금 받을때 ...
+  const nums = [...row.matchAll(/<td[^>]*>\s*([\d,]+(?:\.\d+)?)\s*<\/td>/g)].map((m) =>
+    Number(m[1].replace(/,/g, ""))
+  );
+  const per100 = nums[0];
+  if (!(per100 > 1 && per100 < 20)) throw new Error("네이버 환율 값이 이상함");
+  return per100;
+}
+
+async function getOpenRate() {
+  const res = await fetch("https://open.er-api.com/v6/latest/VND", {
+    signal: AbortSignal.timeout(4000),
+  });
   const json = await res.json();
   const krwPerVnd = json && json.rates && json.rates.KRW;
   if (!krwPerVnd) throw new Error("환율 조회 실패");
-  return (krwPerVnd * 1000000) / 10000;
+  return krwPerVnd * 100;
+}
+
+// per100 = 100동이 몇 원인지, manPerTr = 1tr(100만동)이 몇 만원인지 (두 값은 같은 숫자)
+async function getRate() {
+  try {
+    const per100 = await getNaverRate();
+    return { per100, manPerTr: per100, source: "하나은행 매매기준율 (네이버)", warn: "" };
+  } catch (e) {
+    const per100 = await getOpenRate();
+    return {
+      per100,
+      manPerTr: per100,
+      source: "국제 시세 (open.er-api)",
+      warn: `네이버 환율을 못 읽어서 대신 사용: ${e.message}`,
+    };
+  }
+}
+
+function rateLine(rate) {
+  let t = `※ 환율 100동 = ${rate.per100.toFixed(2)}원 · ${esc(rate.source)}`;
+  if (rate.warn) t += `\n⚠️ ${esc(rate.warn)}`;
+  return t;
 }
 
 async function getCard() {
@@ -440,7 +446,7 @@ async function reply(chatId, text, replyTo, withKeyboard, html) {
 }
 
 // 긴 글은 줄 단위로 나눠서 여러 번 보내기 (텔레그램 글자 제한)
-async function replyLong(chatId, text, replyTo, html) {
+async function replyLong(chatId, text, replyTo) {
   const LIMIT = 3800;
   const chunks = [];
   let cur = "";
@@ -455,7 +461,7 @@ async function replyLong(chatId, text, replyTo, html) {
   if (cur) chunks.push(cur);
 
   for (let i = 0; i < chunks.length; i++) {
-    await reply(chatId, chunks[i], i === 0 ? replyTo : null, false, html);
+    await reply(chatId, chunks[i], i === 0 ? replyTo : null);
   }
 }
 
@@ -561,71 +567,40 @@ async function handleCashAds(chatId, msgId, from, to) {
   await reply(chatId, text, msgId);
 }
 
+// 보고 방 광고 보고: SHOW_GAJEON / SHOW_CASH가 true인 사업만 표시
 async function handleAllAds(chatId, msgId, from, to) {
-  const [loan, gajeon, cash, card] = await Promise.all([
-    calcLoan(from, to),
-    calcAds(from, to, GAJEON_ACCOUNTS, "gajeon_leads"),
-    calcCash(from, to),
+  const jobs = [{ name: "여성대출", run: () => calcLoan(from, to) }];
+  if (SHOW_GAJEON) {
+    jobs.push({ name: "가전공구", run: () => calcAds(from, to, GAJEON_ACCOUNTS, "gajeon_leads") });
+  }
+  if (SHOW_CASH) {
+    jobs.push({ name: "현금화", run: () => calcCash(from, to) });
+  }
+
+  const [results, card] = await Promise.all([
+    Promise.all(jobs.map((j) => j.run())),
     cardBlock(),
   ]);
-  const errors = [...loan.errors, ...gajeon.errors, ...cash.errors];
+  const errors = results.flatMap((r) => r.errors);
+  const total = results.reduce((s, r) => s + r.spend, 0);
 
-  let text =
-    `📊 광고 보고 (${rangeSuffix(from, to)})\n\n` +
-    `[여성대출]\n${adsLines(loan)}\n\n` +
-    `[가전공구]\n${adsLines(gajeon)}\n\n` +
-    `[현금화]\n${adsLines(cash)}\n\n` +
-    `[전체 합계]\n총 지출 광고비 : ${won(loan.spend + gajeon.spend + cash.spend)}\n\n` +
-    `[카드 남은 한도]\n${card}`;
+  let text = `📊 광고 보고 (${rangeSuffix(from, to)})\n\n`;
+  text += jobs.map((j, i) => `[${j.name}]\n${adsLines(results[i])}`).join("\n\n");
+  if (jobs.length > 1) text += `\n\n[전체 합계]\n총 지출 광고비 : ${won(total)}`;
+  text += `\n\n[카드 남은 한도]\n${card}`;
 
   if (errors.length) text += `\n\n⚠️ ${errors.join("\n⚠️ ")}`;
   await reply(chatId, text, msgId);
 }
 
-// ----- 일별·주차별 광고 보고 공용 -----
+// 날짜별 광고비 (예: /광고 7일 일별, /광고 이번달 일별)
+async function handleAdsDaily(chatId, msgId, from, to) {
+  const days = daysBetween(from, to) + 1;
+  if (days > MAX_DAILY_DAYS) {
+    await reply(chatId, `일별 보고는 최대 ${MAX_DAILY_DAYS}일까지 볼 수 있어요. 기간을 줄여주세요.`, msgId);
+    return;
+  }
 
-const AD_PARTS = [
-  { key: "loan", name: "여성대출" },
-  { key: "gajeon", name: "가전공구" },
-  { key: "cash", name: "현금화" },
-];
-
-function emptyAdSum() {
-  return {
-    loan: { spend: 0, count: 0 },
-    gajeon: { spend: 0, count: 0 },
-    cash: { spend: 0, count: 0 },
-  };
-}
-
-function addAdSum(sum, v) {
-  AD_PARTS.forEach((p) => {
-    sum[p.key].spend += v[p.key].spend;
-    sum[p.key].count += v[p.key].count;
-  });
-}
-
-// 한 줄: "라벨 합계 X만원 — 여성대출 X만원(n개) / ..."
-function adSumLine(label, v) {
-  const segs = AD_PARTS.map((p) => ({ name: p.name, spend: v[p.key].spend, count: v[p.key].count }))
-    .filter((s) => s.spend > 0 || s.count > 0);
-  if (!segs.length) return `${label} 광고 없음`;
-  const total = segs.reduce((s, x) => s + x.spend, 0);
-  return (
-    `${label} 합계 ${manShort(total)} — ` +
-    segs.map((s) => `${s.name} ${manShort(s.spend)}(${s.count}개)`).join(" / ")
-  );
-}
-
-function adTotalText(sum) {
-  const spend = AD_PARTS.reduce((s, p) => s + sum[p.key].spend, 0);
-  const count = AD_PARTS.reduce((s, p) => s + sum[p.key].count, 0);
-  return `[기간 합계] 광고비 ${won(spend)} · 디비 ${count}개`;
-}
-
-// 날짜별 광고비·디비 수 불러오기
-// dayOf(d) = { loan: {spend,count}, gajeon: {spend,count}, cash: {spend,count} }
-async function loadAdsByDay(from, to) {
   const errors = [];
   const liveOf = (list) => list.filter((a) => a.id && a.token);
   const safeDaily = async (acc) => {
@@ -648,73 +623,47 @@ async function loadAdsByDay(from, to) {
   const [loanMaps, cMap, gajeonMaps, loanLeads, gajeonLeads, cashLeads] = await Promise.all([
     Promise.all(liveOf(LOAN_ACCOUNTS).map(safeDaily)),
     liveOf([ACCOUNT_C]).length ? safeDaily(ACCOUNT_C) : Promise.resolve({}),
-    Promise.all(liveOf(GAJEON_ACCOUNTS).map(safeDaily)),
+    SHOW_GAJEON ? Promise.all(liveOf(GAJEON_ACCOUNTS).map(safeDaily)) : Promise.resolve([]),
     safeLeads("report_leads", "여성대출"),
-    safeLeads("gajeon_leads", "가전공구"),
-    safeLeads("cash_leads", "현금화"),
+    SHOW_GAJEON ? safeLeads("gajeon_leads", "가전공구") : Promise.resolve({}),
+    SHOW_CASH ? safeLeads("cash_leads", "현금화") : Promise.resolve({}),
   ]);
 
   const sumMaps = (maps, d) => maps.reduce((s, m) => s + (m[d] || 0), 0);
 
-  const dayOf = (d) => ({
-    loan: {
-      spend: sumMaps(loanMaps, d) + (d < CASH_START ? cMap[d] || 0 : 0),
-      count: loanLeads[d] || 0,
-    },
-    gajeon: { spend: sumMaps(gajeonMaps, d), count: gajeonLeads[d] || 0 },
-    cash: { spend: d >= CASH_START ? cMap[d] || 0 : 0, count: cashLeads[d] || 0 },
-  });
-
-  return { dayOf, errors };
-}
-
-// 날짜별 광고비 (예: /광고 7일 일별, /광고 이번달 일별) — 최신 날짜부터
-async function handleAdsDaily(chatId, msgId, from, to) {
-  if (daysBetween(from, to) + 1 > MAX_DAILY_DAYS) {
-    await reply(chatId, `일별 보고는 최대 ${MAX_DAILY_DAYS}일까지 볼 수 있어요. 기간을 줄여주세요.`, msgId);
-    return;
-  }
-
-  const { dayOf, errors } = await loadAdsByDay(from, to);
-  const total = emptyAdSum();
   const lines = [];
+  let totalSpend = 0;
+  let totalLeads = 0;
 
   for (let d = to; d >= from; d = addDays(d, -1)) {
-    const v = dayOf(d);
-    addAdSum(total, v);
-    lines.push(adSumLine(shortLabel(d), v));
+    const loanSpend = sumMaps(loanMaps, d) + (d < CASH_START ? cMap[d] || 0 : 0);
+    const cashSpend = SHOW_CASH && d >= CASH_START ? cMap[d] || 0 : 0;
+    const gajeonSpend = sumMaps(gajeonMaps, d);
+
+    const segs = [
+      { name: "여성대출", spend: loanSpend, count: loanLeads[d] || 0 },
+      { name: "가전공구", spend: gajeonSpend, count: gajeonLeads[d] || 0 },
+      { name: "현금화", spend: cashSpend, count: cashLeads[d] || 0 },
+    ].filter((s) => s.spend > 0 || s.count > 0);
+
+    const daySpend = loanSpend + gajeonSpend + cashSpend;
+    totalSpend += daySpend;
+    totalLeads += segs.reduce((s, x) => s + x.count, 0);
+
+    if (!segs.length) {
+      lines.push(`${shortLabel(d)} 광고 없음`);
+    } else {
+      lines.push(
+        `${shortLabel(d)} 합계 ${manShort(daySpend)} — ` +
+          segs.map((s) => `${s.name} ${manShort(s.spend)}(${s.count}개)`).join(" / ")
+      );
+    }
   }
 
   let text =
     `📊 광고 일별 (${rangeSuffix(from, to)})\n\n` +
     lines.join("\n") +
-    `\n\n${adTotalText(total)}`;
-
-  if (errors.length) text += `\n\n⚠️ ${errors.join("\n⚠️ ")}`;
-  await replyLong(chatId, text, msgId);
-}
-
-// 주차별 광고비 (예: /광고 주차별, /광고 10/1~11/30 주차별) — 1주차부터
-async function handleAdsWeekly(chatId, msgId, from, to) {
-  if (daysBetween(from, to) + 1 > MAX_WEEKLY_DAYS) {
-    await reply(chatId, `주차별 보고는 최대 ${MAX_WEEKLY_DAYS}일까지 볼 수 있어요. 기간을 줄여주세요.`, msgId);
-    return;
-  }
-
-  const { dayOf, errors } = await loadAdsByDay(from, to);
-  const total = emptyAdSum();
-
-  const lines = weekSegments(from, to).map((s) => {
-    const sum = emptyAdSum();
-    for (let d = s.from; d <= s.to; d = addDays(d, 1)) addAdSum(sum, dayOf(d));
-    addAdSum(total, sum);
-    return adSumLine(weekLabel(s), sum);
-  });
-
-  let text =
-    `📊 광고 주차별 (${rangeSuffix(from, to)})\n\n` +
-    lines.join("\n") +
-    `\n\n${adTotalText(total)}`;
+    `\n\n[기간 합계] 광고비 ${won(totalSpend)} · 디비 ${totalLeads}개`;
 
   if (errors.length) text += `\n\n⚠️ ${errors.join("\n⚠️ ")}`;
   await replyLong(chatId, text, msgId);
@@ -723,6 +672,25 @@ async function handleAdsWeekly(chatId, msgId, from, to) {
 async function handleCard(chatId, msgId) {
   const card = await cardBlock();
   await reply(chatId, `💳 카드 남은 한도\n\n${card}`, msgId);
+}
+
+// 환율 보기 (예: /환율, /환율 15 → 15tr 환산)
+async function handleRate(chatId, msgId, arg) {
+  const rate = await getRate();
+  const n = parseFloat(String(arg || "").replace(/[^\d.]/g, ""));
+
+  let text =
+    `💱 환율 (오늘 ${shortLabel(kstToday())} ${kstTimeLabel()} 조회)\n\n` +
+    `100동 = ${rate.per100.toFixed(2)}원\n` +
+    `1tr = ${manWon(rate.manPerTr)}\n` +
+    `10tr = ${manWon(rate.manPerTr * 10)}`;
+
+  if (n > 0) text += `\n\n${n}tr = ${manWon(rate.manPerTr * n)}`;
+
+  text += `\n\n기준: ${rate.source}`;
+  if (rate.warn) text += `\n⚠️ ${rate.warn}`;
+
+  await reply(chatId, text, msgId);
 }
 
 async function consultReport(chatId, msgId, date, table, title) {
@@ -777,35 +745,29 @@ async function handleConsultCash(chatId, msgId, date) {
   await consultReport(chatId, msgId, date, "cash_leads", "💰 상담 현황(현금화)");
 }
 
-// tr 금액을 만원으로 바꿀 준비 (tr 줄이 있을 때만 환율 조회)
-async function makeToMan(rowsList) {
-  let manPerTr = null;
-  let rateError = "";
-  if (rowsList.some((rows) => rows.some((r) => r.unit === "tr"))) {
-    try {
-      manPerTr = await getManPerTr();
-    } catch (e) {
-      rateError = e.message;
-    }
-  }
-  const toMan = (r) => {
-    if (r.unit === "tr") return manPerTr === null ? 0 : r.amount * manPerTr;
-    return r.amount;
-  };
-  return { toMan, manPerTr, rateError };
-}
-
-// 하루 정산 (+ 월 누적, 총누적)
+// 하루 정산
 async function handleSettle(chatId, msgId, date) {
   const monthStart = date.slice(0, 8) + "01";
   const monthNum = Number(date.slice(5, 7));
 
-  // 총누적까지 계산하려고 정산 시트 처음부터 그 날짜까지 한 번에 가져옴
-  const { rows: allRows, expected } = await getSettle(ALL_START, date);
-  const all = allRows.filter((r) => r.date >= monthStart); // 이번 달
-  const rows = all.filter((r) => r.date === date);         // 그 날
+  const { rows: all, expected } = await getSettle(monthStart, date);
+  const rows = all.filter((r) => r.date === date);
 
-  const { toMan, manPerTr, rateError } = await makeToMan([allRows, expected]);
+  let rate = null;
+  let rateError = "";
+  if (all.some((r) => r.unit === "tr") || expected.some((r) => r.unit === "tr")) {
+    try {
+      rate = await getRate();
+    } catch (e) {
+      rateError = e.message;
+    }
+  }
+  const manPerTr = rate ? rate.manPerTr : null;
+
+  const toMan = (r) => {
+    if (r.unit === "tr") return manPerTr === null ? 0 : r.amount * manPerTr;
+    return r.amount;
+  };
 
   const amountText = (r) => {
     if (r.unit === "tr") {
@@ -827,6 +789,12 @@ async function handleSettle(chatId, msgId, date) {
   const incomeTotal = income.reduce((s, r) => s + toMan(r), 0);
   const expenseTotal = expense.reduce((s, r) => s + toMan(r), 0);
 
+  const monthProfit = all.reduce((s, r) => {
+    if (r.type === "수입") return s + toMan(r);
+    if (r.type === "지출") return s - toMan(r);
+    return s;
+  }, 0);
+
   let text = `* ${shortLabel(date)}\n\n`;
 
   if (!rows.length) {
@@ -839,8 +807,7 @@ async function handleSettle(chatId, msgId, date) {
     text += `\n\n<b>오늘 수익 ${man(incomeTotal - expenseTotal)}</b>`;
   }
 
-  text += `\n\n<b>${monthNum}월 누적 ${man(profitOf(all, toMan))}</b>`;
-  text += `\n<b>총누적 수익 ${man(profitOf(allRows, toMan))}</b>`;
+  text += `\n\n<b>${monthNum}월 누적 ${man(monthProfit)}</b>`;
 
   const byDate = (a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
   const today = kstToday();
@@ -871,6 +838,7 @@ async function handleSettle(chatId, msgId, date) {
       .join("\n");
   }
 
+  if (rate) text += `\n\n${rateLine(rate)}`;
   if (rateError) {
     text += `\n\n⚠️ ${esc(rateError)} — tr 금액은 합계에서 빠졌습니다.`;
   }
@@ -880,11 +848,23 @@ async function handleSettle(chatId, msgId, date) {
 
 // 기간 정산 합계 (예: /정산 이번달, /정산 7일, /정산 11/1~11/15)
 async function handleSettleRange(chatId, msgId, from, to) {
-  // 총누적까지 계산하려고 정산 시트 처음부터 기간 끝까지 한 번에 가져옴
-  const { rows: allRows, expected } = await getSettle(ALL_START, to);
-  const rows = allRows.filter((r) => r.date >= from); // 기간 안
+  const { rows, expected } = await getSettle(from, to);
 
-  const { toMan, rateError } = await makeToMan([allRows, expected]);
+  let rate = null;
+  let rateError = "";
+  if (rows.some((r) => r.unit === "tr") || expected.some((r) => r.unit === "tr")) {
+    try {
+      rate = await getRate();
+    } catch (e) {
+      rateError = e.message;
+    }
+  }
+  const manPerTr = rate ? rate.manPerTr : null;
+
+  const toMan = (r) => {
+    if (r.unit === "tr") return manPerTr === null ? 0 : r.amount * manPerTr;
+    return r.amount;
+  };
 
   const income = rows.filter((r) => r.type === "수입");
   const expense = rows.filter((r) => r.type === "지출");
@@ -916,8 +896,6 @@ async function handleSettleRange(chatId, msgId, from, to) {
     text += `\n\n[날짜별]\n${dayLines.join("\n")}`;
   }
 
-  text += `\n\n<b>총누적 수익 ${man(profitOf(allRows, toMan))}</b>`;
-
   // 지금 남아 있는 미결제·예상 (기간과 상관없이 현재 기준)
   const unpaid = expected.filter((r) => r.type === "미결제");
   const planned = expected.filter((r) => r.type !== "미결제");
@@ -928,44 +906,12 @@ async function handleSettleRange(chatId, msgId, from, to) {
     text += `\n[예상 매출 현재] ${planned.length}건 ${man(planned.reduce((s, r) => s + toMan(r), 0))}`;
   }
 
+  if (rate) text += `\n\n${rateLine(rate)}`;
   if (rateError) {
     text += `\n\n⚠️ ${esc(rateError)} — tr 금액은 합계에서 빠졌습니다.`;
   }
 
-  await replyLong(chatId, text, msgId, true);
-}
-
-// 주차별 정산 (예: /정산 주차별, /정산 10/1~11/30 주차별)
-async function handleSettleWeekly(chatId, msgId, from, to) {
-  const { rows: allRows } = await getSettle(ALL_START, to);
-  const rows = allRows.filter((r) => r.date >= from); // 기간 안
-
-  const { toMan, rateError } = await makeToMan([allRows]);
-
-  const sums = {};
-  rows.forEach((r) => {
-    const k = weekKey(r.date);
-    if (!sums[k]) sums[k] = { inc: 0, exp: 0 };
-    if (r.type === "수입") sums[k].inc += toMan(r);
-    else if (r.type === "지출") sums[k].exp += toMan(r);
-  });
-
-  const lines = weekSegments(from, to).map((s) => {
-    const v = sums[s.key] || { inc: 0, exp: 0 };
-    return `${weekLabel(s)} 수입 ${man(v.inc)} · 지출 ${man(v.exp)} → ${man(v.inc - v.exp)}`;
-  });
-
-  let text =
-    `* ${rangeSuffix(from, to)} 주차별 정산\n\n` +
-    lines.join("\n") +
-    `\n\n<b>기간 수익 ${man(profitOf(rows, toMan))}</b>` +
-    `\n<b>총누적 수익 ${man(profitOf(allRows, toMan))}</b>`;
-
-  if (rateError) {
-    text += `\n\n⚠️ ${esc(rateError)} — tr 금액은 합계에서 빠졌습니다.`;
-  }
-
-  await replyLong(chatId, text, msgId, true);
+  await reply(chatId, text, msgId, false, true);
 }
 
 // /메뉴: 입력창 버튼 + 명령어 전체 안내문(고정)
@@ -1034,11 +980,13 @@ async function handleButton(cq) {
   const today = kstToday();
   try {
     if (cq.data === "ads") await handleAllAds(chatId, null, today, today);
+    else if (cq.data === "settle") await handleSettle(chatId, null, today);
+    else if (cq.data === "card") await handleCard(chatId, null);
+    else if (cq.data === "rate") await handleRate(chatId, null, "");
+    // 예전 고정 메시지의 상담 버튼도 계속 작동
     else if (cq.data === "consult") await handleConsult(chatId, null, today);
     else if (cq.data === "consult_g") await handleConsultGajeon(chatId, null, today);
     else if (cq.data === "consult_c") await handleConsultCash(chatId, null, today);
-    else if (cq.data === "settle") await handleSettle(chatId, null, today);
-    else if (cq.data === "card") await handleCard(chatId, null);
   } catch (err) {
     console.error("button error:", err);
     await reply(chatId, "⚠️ 처리 중 오류: " + err.message);
@@ -1067,46 +1015,37 @@ async function runAdsReport(chatId, msgId, handler, arg) {
   await handler(chatId, msgId, r.from, r.to);
 }
 
-// 보고 방 /광고: "주차별" → 주차별, "일별" → 날짜별, 없으면 기간 합계
-// 기간을 안 쓰면 주차별은 이번 달, 일별은 최근 7일
+// 보고 방 /광고: "일별"이 붙으면 날짜별, 아니면 기간 합계
 async function runAllAdsReport(chatId, msgId, arg) {
-  const weekly = /주차별/.test(arg);
   const daily = /일별/.test(arg);
-  const cleaned = arg.replace(/주차별|일별/g, "").trim();
-  const range = cleaned || (weekly ? "이번달" : daily ? "7일" : "");
+  const cleaned = arg.replace(/일별/g, "").trim();
+  const range = daily && !cleaned ? "7일" : cleaned;
 
   const r = parseRangeArg(range);
   if (!r) {
     await reply(
       chatId,
-      "기간 형식을 확인해주세요.\n예: 3일, 11/16~11/18, 이번달, 어제, 11/13\n" +
-        "날짜별: 7일 일별, 이번달 일별\n주차별: 주차별, 10/1~11/30 주차별",
+      "기간 형식을 확인해주세요.\n예: 3일, 11/16~11/18, 이번달, 어제, 11/13\n날짜별: 7일 일별, 이번달 일별",
       msgId
     );
     return;
   }
-  if (weekly) await handleAdsWeekly(chatId, msgId, r.from, r.to);
-  else if (daily) await handleAdsDaily(chatId, msgId, r.from, r.to);
+  if (daily) await handleAdsDaily(chatId, msgId, r.from, r.to);
   else await handleAllAds(chatId, msgId, r.from, r.to);
 }
 
-// 정산: "주차별" → 주차별 (기간 없으면 이번 달), 하루면 하루 보고, 기간이면 기간 합계
+// 정산: 하루면 하루 보고, 기간이면 기간 합계
 async function runSettleReport(chatId, msgId, arg) {
-  const weekly = /주차별/.test(arg);
-  const cleaned = arg.replace(/주차별/g, "").trim();
-  const range = weekly && !cleaned ? "이번달" : cleaned;
-
-  const r = parseRangeArg(range);
+  const r = parseRangeArg(arg);
   if (!r) {
     await reply(
       chatId,
-      "날짜 형식을 확인해주세요.\n예: /정산 11/13, /정산 이번달, /정산 7일, /정산 11/1~11/15, /정산 주차별",
+      "날짜 형식을 확인해주세요.\n예: /정산 11/13, /정산 이번달, /정산 7일, /정산 11/1~11/15",
       msgId
     );
     return;
   }
-  if (weekly) await handleSettleWeekly(chatId, msgId, r.from, r.to);
-  else if (r.from === r.to) await handleSettle(chatId, msgId, r.from);
+  if (r.from === r.to) await handleSettle(chatId, msgId, r.from);
   else await handleSettleRange(chatId, msgId, r.from, r.to);
 }
 
@@ -1155,13 +1094,16 @@ exports.handler = async (event) => {
       else if (cmd === "/상담현금화") await runReport(chatId, id, handleConsultCash, arg);
       else if (cmd === "/정산") await runSettleReport(chatId, id, arg);
       else if (cmd === "/잔액") await handleCard(chatId, id);
+      else if (cmd === "/환율") await handleRate(chatId, id, arg);
       else if (cmd === "/메뉴" || cmd === "/start") await handleMenu(chatId, id);
       else if (text === BTN_ADS) await handleAllAds(chatId, id, today, today);
+      else if (text === BTN_SETTLE) await handleSettle(chatId, id, today);
+      else if (text === BTN_CARD) await handleCard(chatId, id);
+      else if (text === BTN_RATE) await handleRate(chatId, id, "");
+      // 예전 입력창 버튼이 남아 있어도 작동
       else if (text === BTN_CONSULT) await handleConsult(chatId, id, today);
       else if (text === BTN_CONSULT_G) await handleConsultGajeon(chatId, id, today);
       else if (text === BTN_CONSULT_C) await handleConsultCash(chatId, id, today);
-      else if (text === BTN_SETTLE) await handleSettle(chatId, id, today);
-      else if (text === BTN_CARD) await handleCard(chatId, id);
     } else if (chatId === GAJEON_CHAT) {
       if (cmd === "/보고") await runAdsReport(chatId, id, handleGajeonAds, arg);
       else if (cmd === "/상담") await runReport(chatId, id, handleConsultGajeon, arg);
