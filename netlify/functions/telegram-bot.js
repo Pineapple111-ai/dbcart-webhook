@@ -981,10 +981,11 @@ async function handleSettleRange(chatId, msgId, from, to) {
 
 // ===== 송금 정산 (계좌주별 2%) =====
 
-// 송금 금액은 tr(100만동) 단위로 표시, 소수 2자리까지 (예: 1.6tr, 50.12tr)
+// 송금 금액은 tr(100만동) 단위로 표시, 십만동 단위에서 반올림해 소수 1자리까지
+// (예: 2,990,000 → 3tr, 2,570,000 → 2.6tr, 1,830,000 → 1.8tr)
 function dong(n) {
-  const tr = Number((n / 1000000).toFixed(2));
-  return `${tr.toLocaleString("en-US", { maximumFractionDigits: 2 })}tr`;
+  const tr = Math.round(n / 100000) / 10;
+  return `${tr.toLocaleString("en-US", { maximumFractionDigits: 1 })}tr`;
 }
 
 // 보낸 원화는 만원 단위로 표시, 소수 1자리까지 (예: 253.5만원)
