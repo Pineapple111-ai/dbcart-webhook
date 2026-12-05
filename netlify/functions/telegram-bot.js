@@ -1,5 +1,5 @@
 // 디비알림봇 명령어 처리
-// - 보고 방: /광고(기간·일별 가능), /상담(대출), /상담가전, /상담현금화, /정산 (하루 또는 기간), /잔액, /환율, /메뉴 (+ 버튼)
+// - 보고 방: /광고(기간·일별 가능), /상담(대출), /상담가전, /상담현금화, /정산 (하루 또는 기간), /잔액, /환율, /송금 (하루 또는 기간), /메뉴 (+ 버튼)
 // - 디비 (여성대출) 방: /삭제, /보고 (기간 가능)
 // - 디비 (가전공구) 방: /삭제, /보고 (기간 가능), /상담 (+ 날짜)
 // - DB (현금화) 방: /삭제, /보고 (기간 가능), /상담 (+ 날짜)
@@ -31,6 +31,7 @@ const BTN_CONSULT_C = "💰 상담(현금화)";
 const BTN_SETTLE = "🧾 정산";
 const BTN_CARD = "💳 잔액";
 const BTN_RATE = "💱 환율";
+const BTN_REMIT = "💸 송금";
 
 // /메뉴를 입력하면 고정되는 안내문 (명령어 전체 + 예시)
 const GUIDE_TEXT =
@@ -59,6 +60,12 @@ const GUIDE_TEXT =
   "/환율 → 하나은행 매매기준율 (네이버 기준)\n" +
   "/환율 15 → 15tr이 몇 만원인지\n" +
   "\n" +
+  "💸 송금 정산 (계좌주별 2%)\n" +
+  "/송금 → 오늘 계좌주별 받은 금액·정산액\n" +
+  "/송금 어제, /송금 12/3 → 그 날\n" +
+  "/송금 이번달, /송금 7일, /송금 12/1~12/5 → 기간 합계 + 날짜별\n" +
+  "※ [밀린 미지급]은 날짜와 상관없이 지금 기준\n" +
+  "\n" +
   "💬 상담 현황\n" +
   "/상담 → 여성대출 오늘 (/상담 어제, /상담 11/13)\n" +
   "\n" +
@@ -67,6 +74,9 @@ const GUIDE_TEXT =
   "\n" +
   "📝 시트 사용 (예상,미결제 탭)\n" +
   "처리 칸 비움 = 예상, 미결제 = 입금 전, 완료 = 정산 수입에 오늘 날짜로 자동 추가\n" +
+  "\n" +
+  "📝 시트 사용 (송금)\n" +
+  "송금기록 탭에 계좌·받은 금액(동)·보낸 금액(원) 입력, 송금정산 탭에서 지급완료 체크\n" +
   "\n" +
   "🛠 디비 방 (여성대출)\n" +
   "/보고, /보고 3일, /보고 이번달 → 그 방 광고 보고\n" +
@@ -109,6 +119,7 @@ const REPLY_KEYBOARD = {
   keyboard: [
     [{ text: BTN_ADS }, { text: BTN_SETTLE }],
     [{ text: BTN_CARD }, { text: BTN_RATE }],
+    [{ text: BTN_REMIT }],
   ],
   resize_keyboard: true,
   is_persistent: true,
@@ -125,6 +136,7 @@ const INLINE_MENU = {
       { text: BTN_CARD, callback_data: "card" },
       { text: BTN_RATE, callback_data: "rate" },
     ],
+    [{ text: BTN_REMIT, callback_data: "remit" }],
   ],
 };
 
@@ -364,6 +376,18 @@ async function getSettle(from, to) {
   const json = await res.json();
   if (json.error) throw new Error("정산 시트: " + json.error);
   return { rows: json.rows || [], expected: json.expected || [] };
+}
+
+// 송금 시트 조회 (보고용시트 웹앱, type=remit):
+// logs = 기간 안의 송금기록, sums = 기간 안의 송금정산 줄, unpaid = 아직 덜 준 정산 줄 전체
+async function getRemit(from, to) {
+  const url =
+    `${process.env.SETTLE_URL}?key=${encodeURIComponent(process.env.SETTLE_KEY)}` +
+    `&type=remit&from=${from}&to=${to}`;
+  const res = await fetch(url, { redirect: "follow" });
+  const json = await res.json();
+  if (json.error) throw new Error("송금 시트: " + json.error);
+  return { logs: json.logs || [], sums: json.sums || [], unpaid: json.unpaid || [] };
 }
 
 // ===== 환율 =====
@@ -955,6 +979,168 @@ async function handleSettleRange(chatId, msgId, from, to) {
   await reply(chatId, text, msgId, false, true);
 }
 
+// ===== 송금 정산 (계좌주별 2%) =====
+
+function dong(n) {
+  return `${Math.round(n).toLocaleString("en-US")}동`;
+}
+
+function wonText(n) {
+  return `${Math.round(n).toLocaleString("ko-KR")}원`;
+}
+
+// 지급 상태 표시
+function remitStatus(s) {
+  if (!s) return "";
+  if (!s.paid) return "⏳ 미지급";
+  if (s.due > 0) return `⚠️ 추가 지급 ${dong(s.due)}`;
+  if (s.paidAmt > s.fee) return `⚠️ 초과 지급 ${dong(s.paidAmt - s.fee)}`;
+  return "✅ 지급";
+}
+
+// 보낸 원화 합계 + 평균 환율 한 줄
+function remitKrwLine(logs) {
+  const withKrw = logs.filter((l) => l.krw > 0);
+  if (!withKrw.length) return "보낸 금액(원) 입력 없음";
+  const krw = withKrw.reduce((s, l) => s + l.krw, 0);
+  const vnd = withKrw.reduce((s, l) => s + l.vnd, 0);
+  let t = `보낸 금액 ${wonText(krw)} (평균 100동 = ${((krw / vnd) * 100).toFixed(2)}원)`;
+  const missing = logs.length - withKrw.length;
+  if (missing > 0) t += `\n※ 원화 미입력 ${missing}건은 평균에서 빠짐`;
+  return t;
+}
+
+// 송금기록을 계좌주별로 묶기 (계좌주 이름 순)
+function groupByOwner(logs) {
+  const map = {};
+  logs.forEach((l) => {
+    if (!map[l.owner]) map[l.owner] = { owner: l.owner, count: 0, total: 0, byAcc: {} };
+    const g = map[l.owner];
+    g.count++;
+    g.total += l.vnd;
+    g.byAcc[l.account] = (g.byAcc[l.account] || 0) + l.vnd;
+  });
+  return Object.values(map).sort((a, b) => a.owner.localeCompare(b.owner, "ko"));
+}
+
+// 밀린 미지급 블록 (exceptDate 날짜는 빼고, 오래된 순)
+function remitUnpaidBlock(unpaid, exceptDate) {
+  const list = unpaid
+    .filter((u) => u.date !== exceptDate)
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  if (!list.length) return "";
+  const total = list.reduce((s, u) => s + u.due, 0);
+  return (
+    `\n\n[밀린 미지급] ${list.length}건 ${dong(total)}\n` +
+    list.map((u, i) => `${i + 1}. ${shortLabel(u.date)} ${u.owner} ${dong(u.due)}`).join("\n")
+  );
+}
+
+// 하루 송금 정산 (예: /송금, /송금 어제, /송금 12/3)
+async function handleRemit(chatId, msgId, date) {
+  const { logs, sums, unpaid } = await getRemit(date, date);
+
+  let text = `💸 송금 정산 (${titleSuffix(date)})\n\n`;
+
+  if (!logs.length) {
+    text += "입력된 송금이 없습니다.";
+  } else {
+    const owners = groupByOwner(logs);
+    let feeTotal = 0;
+
+    text += owners
+      .map((g) => {
+        const s = sums.find((x) => x.date === date && x.owner === g.owner);
+        const fee = s ? s.fee : 0;
+        feeTotal += fee;
+        const accLines = Object.keys(g.byAcc)
+          .map((a) => ` - ${a} ${g.byAcc[a].toLocaleString("en-US")}`)
+          .join("\n");
+        return (
+          `[${g.owner}] ${g.count}건 ${dong(g.total)}\n` +
+          `${accLines}\n` +
+          ` → 정산 ${dong(fee)} ${remitStatus(s)}`
+        );
+      })
+      .join("\n\n");
+
+    const total = logs.reduce((s, l) => s + l.vnd, 0);
+    text += `\n\n합계 ${logs.length}건 ${dong(total)} · 정산 ${dong(feeTotal)}`;
+    text += `\n${remitKrwLine(logs)}`;
+  }
+
+  text += remitUnpaidBlock(unpaid, date);
+  await replyLong(chatId, text, msgId);
+}
+
+// 기간 송금 정산 (예: /송금 이번달, /송금 7일, /송금 12/1~12/5)
+async function handleRemitRange(chatId, msgId, from, to) {
+  const { logs, sums, unpaid } = await getRemit(from, to);
+
+  let text = `💸 송금 정산 (${rangeSuffix(from, to)})\n\n`;
+
+  if (!logs.length) {
+    text += "입력된 송금이 없습니다.";
+  } else {
+    const owners = groupByOwner(logs);
+    let feeTotal = 0;
+    let dueTotal = 0;
+
+    const ownerLines = owners.map((g) => {
+      const mine = sums.filter((s) => s.owner === g.owner);
+      const fee = mine.reduce((s, x) => s + x.fee, 0);
+      const due = mine.reduce((s, x) => s + x.due, 0);
+      feeTotal += fee;
+      dueTotal += due;
+      return (
+        `${g.owner} ${g.count}건 ${dong(g.total)} → 정산 ${dong(fee)}` +
+        (due > 0 ? ` (미지급 ${dong(due)})` : " ✅")
+      );
+    });
+
+    const total = logs.reduce((s, l) => s + l.vnd, 0);
+    text += `[계좌주별]\n${ownerLines.join("\n")}`;
+    text += `\n\n합계 ${logs.length}건 ${dong(total)} · 정산 ${dong(feeTotal)}`;
+    if (dueTotal > 0) text += ` (미지급 ${dong(dueTotal)})`;
+    text += `\n${remitKrwLine(logs)}`;
+
+    // 날짜별
+    const days = {};
+    logs.forEach((l) => {
+      if (!days[l.date]) days[l.date] = { vnd: 0, fee: 0 };
+      days[l.date].vnd += l.vnd;
+    });
+    sums.forEach((s) => {
+      if (days[s.date]) days[s.date].fee += s.fee;
+    });
+    const dayLines = Object.keys(days)
+      .sort()
+      .map((d) => `${shortLabel(d)} ${dong(days[d].vnd)} · 정산 ${dong(days[d].fee)}`);
+    text += `\n\n[날짜별]\n${dayLines.join("\n")}`;
+  }
+
+  // 기간과 상관없이 지금 남은 미지급
+  const allDue = unpaid.reduce((s, u) => s + u.due, 0);
+  if (unpaid.length) text += `\n\n[미지급 현재] ${unpaid.length}건 ${dong(allDue)}`;
+
+  await replyLong(chatId, text, msgId);
+}
+
+// /송금: 하루면 하루 보고, 기간이면 기간 합계
+async function runRemitReport(chatId, msgId, arg) {
+  const r = parseRangeArg(arg);
+  if (!r) {
+    await reply(
+      chatId,
+      "날짜 형식을 확인해주세요.\n예: /송금 어제, /송금 12/3, /송금 이번달, /송금 7일, /송금 12/1~12/5",
+      msgId
+    );
+    return;
+  }
+  if (r.from === r.to) await handleRemit(chatId, msgId, r.from);
+  else await handleRemitRange(chatId, msgId, r.from, r.to);
+}
+
 // /메뉴: 입력창 버튼 + 명령어 전체 안내문(고정)
 async function handleMenu(chatId, msgId) {
   if (useKeyboard) {
@@ -1024,6 +1210,7 @@ async function handleButton(cq) {
     else if (cq.data === "settle") await handleSettle(chatId, null, today);
     else if (cq.data === "card") await handleCard(chatId, null);
     else if (cq.data === "rate") await handleRate(chatId, null, "");
+    else if (cq.data === "remit") await handleRemit(chatId, null, today);
     // 예전 고정 메시지의 상담 버튼도 계속 작동
     else if (cq.data === "consult") await handleConsult(chatId, null, today);
     else if (cq.data === "consult_g") await handleConsultGajeon(chatId, null, today);
@@ -1136,11 +1323,13 @@ exports.handler = async (event) => {
       else if (cmd === "/정산") await runSettleReport(chatId, id, arg);
       else if (cmd === "/잔액") await handleCard(chatId, id);
       else if (cmd === "/환율") await handleRate(chatId, id, arg);
+      else if (cmd === "/송금") await runRemitReport(chatId, id, arg);
       else if (cmd === "/메뉴" || cmd === "/start") await handleMenu(chatId, id);
       else if (text === BTN_ADS) await handleAllAds(chatId, id, today, today);
       else if (text === BTN_SETTLE) await handleSettle(chatId, id, today);
       else if (text === BTN_CARD) await handleCard(chatId, id);
       else if (text === BTN_RATE) await handleRate(chatId, id, "");
+      else if (text === BTN_REMIT) await handleRemit(chatId, id, today);
       // 예전 입력창 버튼이 남아 있어도 작동
       else if (text === BTN_CONSULT) await handleConsult(chatId, id, today);
       else if (text === BTN_CONSULT_G) await handleConsultGajeon(chatId, id, today);
