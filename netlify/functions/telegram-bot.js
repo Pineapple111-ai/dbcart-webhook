@@ -987,8 +987,10 @@ function dong(n) {
   return `${tr.toLocaleString("en-US", { maximumFractionDigits: 2 })}tr`;
 }
 
+// 보낸 원화는 만원 단위로 표시, 소수 1자리까지 (예: 253.5만원)
 function wonText(n) {
-  return `${Math.round(n).toLocaleString("ko-KR")}원`;
+  const m = Number((n / 10000).toFixed(1));
+  return `${m.toLocaleString("ko-KR", { maximumFractionDigits: 1 })}만원`;
 }
 
 // 지급 상태 표시
