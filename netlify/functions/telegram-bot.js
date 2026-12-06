@@ -76,8 +76,8 @@ const GUIDE_TEXT =
   "💬 상담 현황\n" +
   "/상담 → 여성대출 오늘 (/상담 어제, /상담 11/13)\n" +
   "\n" +
-  "💳 카드 남은 한도\n" +
-  "/잔액\n" +
+  "💳 카드 현황 (카드정리 탭)\n" +
+  "/잔액 → 카드별 납부일·납부금액·남은 한도, 납부 합계(만원)\n" +
   "\n" +
   "📝 시트 사용 (예상,미결제 탭)\n" +
   "처리 칸 비움 = 예상, 미결제 = 입금 전, 완료 = 정산 수입에 오늘 날짜로 자동 추가\n" +
@@ -778,9 +778,96 @@ async function handleAdsDaily(chatId, msgId, from, to) {
   await replyLong(chatId, text, msgId);
 }
 
+// 카드정리 탭 조회 (보고용시트 웹앱, type=card):
+// cards = [{ bank, total, payDay, due, remain }], vpMail·vpCheck = VP 자동 연동 시각
+async function getCards() {
+  const url =
+    `${process.env.SETTLE_URL}?key=${encodeURIComponent(process.env.SETTLE_KEY)}&type=card`;
+  const res = await fetch(url, { redirect: "follow" });
+  const json = await res.json();
+  if (json.error) throw new Error("카드정리 탭: " + json.error);
+  return { cards: json.cards || [], vpMail: json.vpMail || "", vpCheck: json.vpCheck || "" };
+}
+
+// 숫자면 tr 표시 (소수 1자리, .0 생략), 글자(X 등)는 그대로
+function trVal(v) {
+  if (typeof v === "number") return `${Math.round(v * 10) / 10}tr`;
+  const t = String(v == null ? "" : v).trim();
+  return t || "-";
+}
+
+// 납부일(매월 N일)까지 남은 일수. 이번 달 날짜가 지났으면 다음 달 (말일보다 크면 말일)
+function daysToPayDay(payDay) {
+  const today = kstToday();
+  const y = Number(today.slice(0, 4));
+  const m = Number(today.slice(5, 7));
+  const at = (yy, mm) => {
+    const lastDay = new Date(Date.UTC(yy, mm, 0)).getUTCDate();
+    const d = Math.min(payDay, lastDay);
+    return `${yy}-${String(mm).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  };
+  let date = at(y, m);
+  if (date < today) date = m === 12 ? at(y + 1, 1) : at(y, m + 1);
+  return daysBetween(today, date);
+}
+
+// 💳 잔액 / /잔액 → 카드 현황 (카드정리 탭, 납부일 가까운 순)
 async function handleCard(chatId, msgId) {
-  const card = await cardBlock();
-  await reply(chatId, `💳 카드 남은 한도\n\n${card}`, msgId);
+  const { cards, vpMail, vpCheck } = await getCards();
+
+  let rate = null;
+  let rateError = "";
+  try {
+    rate = await getRate();
+  } catch (e) {
+    rateError = e.message;
+  }
+  const manText = (tr) => (rate ? ` (${man(tr * rate.manPerTr)})` : "");
+
+  const num = (v) => (typeof v === "number" ? v : 0);
+  const dueTotal = cards.reduce((s, c) => s + num(c.due), 0);
+  const remainTotal = cards.reduce((s, c) => s + num(c.remain), 0);
+  const limitTotal = cards.reduce((s, c) => s + num(c.total), 0);
+
+  let text = `💳 카드 현황 (${titleSuffix(kstToday())})\n\n`;
+
+  if (!cards.length) {
+    text += "카드정리 탭에 카드가 없습니다.";
+  } else {
+    text += `이번 달 납부 ${trVal(dueTotal)}${manText(dueTotal)}\n\n`;
+
+    const list = cards
+      .map((c) => {
+        const day = Number(c.payDay);
+        return { ...c, day, left: day >= 1 && day <= 31 ? daysToPayDay(day) : 999 };
+      })
+      .sort((a, b) => a.left - b.left);
+
+    text += list
+      .map((c, i) => {
+        const when =
+          c.left === 999 ? "납부일 없음" : `${c.day}일 납부 (${c.left === 0 ? "오늘" : "D-" + c.left})`;
+        const due = typeof c.due === "number" ? `${trVal(c.due)}${manText(c.due)}` : trVal(c.due);
+        return (
+          `${i + 1}. ${c.bank} · ${when}\n` +
+          `   납부 ${due} · 남은 ${trVal(c.remain)} / ${trVal(c.total)}`
+        );
+      })
+      .join("\n");
+
+    text +=
+      `\n\n[합계]\n` +
+      `납부 ${trVal(dueTotal)}${manText(dueTotal)}\n` +
+      `남은 ${trVal(remainTotal)} · 총 한도 ${trVal(limitTotal)}`;
+  }
+
+  if (vpMail || vpCheck) {
+    text += `\n\n※ VP는 자동 연동${vpMail ? ` (${vpMail} 메일 기준` : " ("}${vpCheck ? `, ${vpCheck} 확인)` : ")"}`;
+  }
+  if (rate) text += `\n${rateLine(rate)}`;
+  if (rateError) text += `\n⚠️ 환율 조회 실패: ${rateError}`;
+
+  await reply(chatId, text, msgId);
 }
 
 // 환율 보기 (예: /환율, /환율 15 → 15tr 환산)
