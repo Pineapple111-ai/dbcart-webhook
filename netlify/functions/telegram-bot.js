@@ -54,7 +54,8 @@ const GUIDE_TEXT =
   "/정산 어제, /정산 11/13 → 그 날\n" +
   "/정산 이번달, /정산 7일 → 기간 합계 + 날짜별\n" +
   "/정산 11/1~11/15 → 기간 합계\n" +
-  "/정산 11월 주별, /정산 이번달 주별 → 월~일 주차별\n" +
+  "/정산 주별 → 처음부터 지금까지 월~일 주차별\n" +
+  "/정산 11월 주별, /정산 이번달 주별 → 그 기간만 주차별\n" +
   "※ [미결제]·[예상 매출]은 날짜와 상관없이 지금 기준\n" +
   "※ tr 금액은 하나은행 매매기준율(네이버)로 계산\n" +
   "\n" +
@@ -554,7 +555,7 @@ async function reply(chatId, text, replyTo, withKeyboard, html) {
 }
 
 // 긴 글은 줄 단위로 나눠서 여러 번 보내기 (텔레그램 글자 제한)
-async function replyLong(chatId, text, replyTo) {
+async function replyLong(chatId, text, replyTo, html) {
   const LIMIT = 3800;
   const chunks = [];
   let cur = "";
@@ -569,7 +570,7 @@ async function replyLong(chatId, text, replyTo) {
   if (cur) chunks.push(cur);
 
   for (let i = 0; i < chunks.length; i++) {
-    await reply(chatId, chunks[i], i === 0 ? replyTo : null);
+    await reply(chatId, chunks[i], i === 0 ? replyTo : null, false, html);
   }
 }
 
@@ -975,8 +976,13 @@ function dayWithWeekday(date) {
 
 // 기간 정산 합계 (예: /정산 이번달, /정산 7일, /정산 11/1~11/15)
 // weekly = true 이면 [날짜별] 대신 [주별] (월~일 기준, 예: /정산 11월 주별)
+// from 이 비어 있으면 정산 탭에 처음 입력된 날짜부터 (예: /정산 주별)
 async function handleSettleRange(chatId, msgId, from, to, weekly) {
-  const { rows, expected } = await getSettle(from, to);
+  const allTime = !from;
+  const { rows, expected } = await getSettle(allTime ? "2000-01-01" : from, to);
+  if (allTime) {
+    from = rows.reduce((min, r) => (r.date < min ? r.date : min), to);
+  }
 
   let rate = null;
   let rateError = "";
@@ -999,7 +1005,8 @@ async function handleSettleRange(chatId, msgId, from, to, weekly) {
   const incomeTotal = income.reduce((s, r) => s + toMan(r), 0);
   const expenseTotal = expense.reduce((s, r) => s + toMan(r), 0);
 
-  let text = `* ${rangeSuffix(from, to)} ${weekly ? "주별 정산" : "정산"}\n\n`;
+  let text =
+    `* ${allTime ? "처음부터 " : ""}${rangeSuffix(from, to)} ${weekly ? "주별 정산" : "정산"}\n\n`;
 
   if (!rows.length) {
     text += `입력된 정산이 없습니다.`;
@@ -1061,7 +1068,7 @@ async function handleSettleRange(chatId, msgId, from, to, weekly) {
     text += `\n\n⚠️ ${esc(rateError)} — tr 금액은 합계에서 빠졌습니다.`;
   }
 
-  await reply(chatId, text, msgId, false, true);
+  await replyLong(chatId, text, msgId, true);
 }
 
 // ===== 송금 정산 (계좌주별 2%) =====
@@ -1422,13 +1429,17 @@ async function runAllAdsReport(chatId, msgId, arg) {
 async function runSettleReport(chatId, msgId, arg) {
   const weekly = /주별/.test(arg);
   const cleaned = arg.replace(/주별/g, "").trim();
-  const range = weekly && !cleaned ? "이번달" : cleaned;
+  // "/정산 주별"만 쓰면 처음부터 오늘까지
+  if (weekly && !cleaned) {
+    await handleSettleRange(chatId, msgId, null, kstToday(), true);
+    return;
+  }
 
-  const r = parseRangeArg(range);
+  const r = parseRangeArg(cleaned);
   if (!r) {
     await reply(
       chatId,
-      "날짜 형식을 확인해주세요.\n예: /정산 11/13, /정산 이번달, /정산 7일, /정산 11/1~11/15\n주별: /정산 11월 주별, /정산 이번달 주별",
+      "날짜 형식을 확인해주세요.\n예: /정산 11/13, /정산 이번달, /정산 7일, /정산 11/1~11/15\n주별: /정산 주별, /정산 11월 주별, /정산 이번달 주별",
       msgId
     );
     return;
