@@ -54,6 +54,7 @@ const GUIDE_TEXT =
   "/정산 어제, /정산 11/13 → 그 날\n" +
   "/정산 이번달, /정산 7일 → 기간 합계 + 날짜별\n" +
   "/정산 11/1~11/15 → 기간 합계\n" +
+  "/정산 11월 주별, /정산 이번달 주별 → 월~일 주차별\n" +
   "※ [미결제]·[예상 매출]은 날짜와 상관없이 지금 기준\n" +
   "※ tr 금액은 하나은행 매매기준율(네이버)로 계산\n" +
   "\n" +
@@ -231,7 +232,31 @@ function parseRangeArg(arg) {
 
   if (s === "이번달") return { from: today.slice(0, 8) + "01", to: today };
 
-  let m = s.match(/^(\d{1,3})일$/);
+  // 지난달 → 지난달 1일 ~ 말일
+  if (s === "지난달") {
+    const thisFirst = today.slice(0, 8) + "01";
+    const lastEnd = addDays(thisFirst, -1);
+    return { from: lastEnd.slice(0, 8) + "01", to: lastEnd };
+  }
+
+  // 11월 → 11월 1일 ~ 말일 (이번 달이면 오늘까지, 아직 안 온 달이면 작년)
+  let m = s.match(/^(\d{1,2})월$/);
+  if (m) {
+    const mon = Number(m[1]);
+    if (mon < 1 || mon > 12) return null;
+    let y = Number(today.slice(0, 4));
+    let from = `${y}-${String(mon).padStart(2, "0")}-01`;
+    if (from > today) {
+      y -= 1;
+      from = `${y}-${String(mon).padStart(2, "0")}-01`;
+    }
+    const nextFirst =
+      mon === 12 ? `${y + 1}-01-01` : `${y}-${String(mon + 1).padStart(2, "0")}-01`;
+    const end = addDays(nextFirst, -1);
+    return { from, to: end < today ? end : today };
+  }
+
+  m = s.match(/^(\d{1,3})일$/);
   if (m) {
     const n = Number(m[1]);
     if (n < 1) return null;
@@ -249,7 +274,6 @@ function parseRangeArg(arg) {
   const d = parseDateArg(s);
   return d ? { from: d, to: d } : null;
 }
-
 function titleSuffix(date) {
   return date === kstToday()
     ? `오늘 ${shortLabel(date)} ${kstTimeLabel()} 기준`
@@ -930,8 +954,28 @@ async function handleSettle(chatId, msgId, date) {
   await reply(chatId, text, msgId, false, true);
 }
 
+// 기간을 월~일 주로 나누기 → [{ from, to }] (첫 주·마지막 주는 기간에 맞춰 잘림)
+function splitWeeks(from, to) {
+  const weeks = [];
+  let cur = from;
+  while (cur <= to) {
+    const dow = new Date(cur + "T00:00:00Z").getUTCDay(); // 0=일 ~ 6=토
+    const sunday = addDays(cur, (7 - dow) % 7);
+    const end = sunday < to ? sunday : to;
+    weeks.push({ from: cur, to: end });
+    cur = addDays(end, 1);
+  }
+  return weeks;
+}
+
+const WEEKDAY = ["일", "월", "화", "수", "목", "금", "토"];
+function dayWithWeekday(date) {
+  return `${shortLabel(date)}(${WEEKDAY[new Date(date + "T00:00:00Z").getUTCDay()]})`;
+}
+
 // 기간 정산 합계 (예: /정산 이번달, /정산 7일, /정산 11/1~11/15)
-async function handleSettleRange(chatId, msgId, from, to) {
+// weekly = true 이면 [날짜별] 대신 [주별] (월~일 기준, 예: /정산 11월 주별)
+async function handleSettleRange(chatId, msgId, from, to, weekly) {
   const { rows, expected } = await getSettle(from, to);
 
   let rate = null;
@@ -955,7 +999,7 @@ async function handleSettleRange(chatId, msgId, from, to) {
   const incomeTotal = income.reduce((s, r) => s + toMan(r), 0);
   const expenseTotal = expense.reduce((s, r) => s + toMan(r), 0);
 
-  let text = `* ${rangeSuffix(from, to)} 정산\n\n`;
+  let text = `* ${rangeSuffix(from, to)} ${weekly ? "주별 정산" : "정산"}\n\n`;
 
   if (!rows.length) {
     text += `입력된 정산이 없습니다.`;
@@ -964,20 +1008,42 @@ async function handleSettleRange(chatId, msgId, from, to) {
     text += `[지출] ${expense.length}건 ${man(expenseTotal)}\n\n`;
     text += `<b>기간 수익 ${man(incomeTotal - expenseTotal)}</b>`;
 
-    // 날짜별
-    const days = {};
-    rows.forEach((r) => {
-      if (!days[r.date]) days[r.date] = { inc: 0, exp: 0 };
-      if (r.type === "수입") days[r.date].inc += toMan(r);
-      else if (r.type === "지출") days[r.date].exp += toMan(r);
-    });
-    const dayLines = Object.keys(days)
-      .sort()
-      .map((d) => {
-        const v = days[d];
-        return `${shortLabel(d)} 수입 ${man(v.inc)} · 지출 ${man(v.exp)} → ${man(v.inc - v.exp)}`;
+    if (weekly) {
+      // 주별 (월~일)
+      const weekLines = splitWeeks(from, to).map((w, i) => {
+        let inc = 0;
+        let exp = 0;
+        rows.forEach((r) => {
+          if (r.date < w.from || r.date > w.to) return;
+          if (r.type === "수입") inc += toMan(r);
+          else if (r.type === "지출") exp += toMan(r);
+        });
+        const label =
+          w.from === w.to
+            ? dayWithWeekday(w.from)
+            : `${dayWithWeekday(w.from)}~${dayWithWeekday(w.to)}`;
+        return (
+          `${i + 1}주차 ${label}\n` +
+          `   수입 ${man(inc)} · 지출 ${man(exp)} → <b>${man(inc - exp)}</b>`
+        );
       });
-    text += `\n\n[날짜별]\n${dayLines.join("\n")}`;
+      text += `\n\n[주별]\n${weekLines.join("\n")}`;
+    } else {
+      // 날짜별
+      const days = {};
+      rows.forEach((r) => {
+        if (!days[r.date]) days[r.date] = { inc: 0, exp: 0 };
+        if (r.type === "수입") days[r.date].inc += toMan(r);
+        else if (r.type === "지출") days[r.date].exp += toMan(r);
+      });
+      const dayLines = Object.keys(days)
+        .sort()
+        .map((d) => {
+          const v = days[d];
+          return `${shortLabel(d)} 수입 ${man(v.inc)} · 지출 ${man(v.exp)} → ${man(v.inc - v.exp)}`;
+        });
+      text += `\n\n[날짜별]\n${dayLines.join("\n")}`;
+    }
   }
 
   // 지금 남아 있는 미결제·예상 (기간과 상관없이 현재 기준)
@@ -1352,21 +1418,25 @@ async function runAllAdsReport(chatId, msgId, arg) {
   else await handleAllAds(chatId, msgId, r.from, r.to);
 }
 
-// 정산: 하루면 하루 보고, 기간이면 기간 합계
+// 정산: 하루면 하루 보고, 기간이면 기간 합계, "주별"이 붙으면 월~일 주차별
 async function runSettleReport(chatId, msgId, arg) {
-  const r = parseRangeArg(arg);
+  const weekly = /주별/.test(arg);
+  const cleaned = arg.replace(/주별/g, "").trim();
+  const range = weekly && !cleaned ? "이번달" : cleaned;
+
+  const r = parseRangeArg(range);
   if (!r) {
     await reply(
       chatId,
-      "날짜 형식을 확인해주세요.\n예: /정산 11/13, /정산 이번달, /정산 7일, /정산 11/1~11/15",
+      "날짜 형식을 확인해주세요.\n예: /정산 11/13, /정산 이번달, /정산 7일, /정산 11/1~11/15\n주별: /정산 11월 주별, /정산 이번달 주별",
       msgId
     );
     return;
   }
-  if (r.from === r.to) await handleSettle(chatId, msgId, r.from);
-  else await handleSettleRange(chatId, msgId, r.from, r.to);
+  if (weekly) await handleSettleRange(chatId, msgId, r.from, r.to, true);
+  else if (r.from === r.to) await handleSettle(chatId, msgId, r.from);
+  else await handleSettleRange(chatId, msgId, r.from, r.to, false);
 }
-
 exports.handler = async (event) => {
   const secret = event.headers["x-telegram-bot-api-secret-token"];
   if (secret !== process.env.TG_WEBHOOK_SECRET) {
