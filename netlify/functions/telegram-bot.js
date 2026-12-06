@@ -1,5 +1,5 @@
 // 디비알림봇 명령어 처리
-// - 보고 방: /광고(기간·일별 가능), /상담(대출), /상담가전, /상담현금화, /정산 (하루 또는 기간), /잔액, /환율, /송금 (하루 또는 기간), /오다 (대출 고객 납부 내역), /메뉴 (+ 버튼)
+// - 보고 방: /광고(기간·일별 가능), /상담(대출), /상담가전, /상담현금화, /정산 (하루 또는 기간), /잔액, /환율, /송금 (하루 또는 기간), /오다 (고객별 총 납부액), /오다상세 (납부 내역 전체), /메뉴 (+ 버튼)
 // - 디비 (여성대출) 방: /삭제, /보고 (기간 가능)
 // - 디비 (가전공구) 방: /삭제, /보고 (기간 가능), /상담 (+ 날짜)
 // - DB (현금화) 방: /삭제, /보고 (기간 가능), /상담 (+ 날짜)
@@ -67,8 +67,9 @@ const GUIDE_TEXT =
   "/송금 이번달, /송금 7일, /송금 12/1~12/5 → 기간 합계 + 날짜별\n" +
   "※ [밀린 미지급]은 날짜와 상관없이 지금 기준\n" +
   "\n" +
-  "📒 대출 고객 납부 내역\n" +
-  "/오다 → 납부 기록이 있는 고객 전부, 지금까지 납부 내역 (최근 납부 고객부터)\n" +
+  "📒 대출 고객 납부\n" +
+  "/오다 → 고객 이름 · 총 납부액만 (최근 납부 고객부터)\n" +
+  "/오다상세 → 고객별 서류·차수·금액·날짜 전체 내역\n" +
   "\n" +
   "💬 상담 현황\n" +
   "/상담 → 여성대출 오늘 (/상담 어제, /상담 11/13)\n" +
@@ -1178,11 +1179,29 @@ function payDate(d) {
   return m ? `${Number(m[2])}/${Number(m[3])}` : String(d || "");
 }
 
-// 납부 기록이 있는 고객 전부, 지금까지 납부 내역 (최근 납부 고객부터)
+// /오다: 고객 이름 · 총 납부액만 (최근 납부 고객부터)
 async function handleOda(chatId, msgId) {
   const { customers } = await getOda();
 
-  let text = `📒 대출 고객 납부 내역 (${titleSuffix(kstToday())})\n\n`;
+  let text = `📒 대출 고객 납부 현황 (${titleSuffix(kstToday())})\n\n`;
+
+  if (!customers.length) {
+    text += "납부 기록이 있는 고객이 없습니다.";
+  } else {
+    const total = customers.reduce((s, c) => s + c.total, 0);
+    text += customers.map((c, i) => `${i + 1}. ${c.name} ${payText(c.total)}`).join("\n");
+    text += `\n\n합계 ${customers.length}명 · ${payText(total)}`;
+    text += `\n자세히 보려면 /오다상세`;
+  }
+
+  await replyLong(chatId, text, msgId);
+}
+
+// /오다상세: 고객별 서류·차수·금액·날짜 전체 내역 (최근 납부 고객부터)
+async function handleOdaDetail(chatId, msgId) {
+  const { customers } = await getOda();
+
+  let text = `📒 대출 고객 납부 내역 상세 (${titleSuffix(kstToday())})\n\n`;
 
   if (!customers.length) {
     text += "납부 기록이 있는 고객이 없습니다.";
@@ -1395,6 +1414,7 @@ exports.handler = async (event) => {
       else if (cmd === "/잔액") await handleCard(chatId, id);
       else if (cmd === "/환율") await handleRate(chatId, id, arg);
       else if (cmd === "/송금") await runRemitReport(chatId, id, arg);
+      else if (cmd === "/오다상세" || (cmd === "/오다" && arg === "상세")) await handleOdaDetail(chatId, id);
       else if (cmd === "/오다") await handleOda(chatId, id);
       else if (cmd === "/메뉴" || cmd === "/start") await handleMenu(chatId, id);
       else if (text === BTN_ADS) await handleAllAds(chatId, id, today, today);
