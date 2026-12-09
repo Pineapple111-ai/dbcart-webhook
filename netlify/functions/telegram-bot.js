@@ -1547,17 +1547,19 @@ async function runSettleReport(chatId, msgId, arg) {
 
 // ===== 여성대출 상세 광고 보고 (디비 (여성대출) 방 전용) =====
 // /광고 계정 · /광고 캠페인 · /광고 세트 · /광고 소재 (+ 기간, /보고 계정 … 도 같음)
+// 계정별은 계정마다 자세히, 캠페인·세트·소재는 단가 낮은 순 순위표
 // 계정·캠페인·세트·광고별 디비 수는 메타 "웹사이트 등록 완료" 집계(근사치),
 // 맨 아래 합계는 디비카트 실제 디비 수(report_leads)로 계산
 
 const DETAIL_ACCOUNTS = [
-  { label: "여성대출 01", id: process.env.META_ACCOUNT_B, token: process.env.META_TOKEN_B },
-  { label: "여성대출 02", id: process.env.META_ACCOUNT_C, token: process.env.META_TOKEN_C, split: true },
-  { label: "여성대출 (중단)", id: process.env.META_ACCOUNT_A, token: process.env.META_TOKEN_A },
+  { label: "여성대출 01", short: "01", id: process.env.META_ACCOUNT_B, token: process.env.META_TOKEN_B },
+  { label: "여성대출 02", short: "02", id: process.env.META_ACCOUNT_C, token: process.env.META_TOKEN_C, split: true },
+  { label: "여성대출 (중단)", short: "중단", id: process.env.META_ACCOUNT_A, token: process.env.META_TOKEN_A },
 ];
 
 const DETAIL_LEVELS = { 계정: "account", 캠페인: "campaign", 세트: "adset", 소재: "ad" };
 const DETAIL_TITLES = { account: "계정별", campaign: "캠페인별", adset: "광고 세트별", ad: "광고별" };
+const DETAIL_DEPTH = { campaign: 1, adset: 2, ad: 3 };
 const DETAIL_FIELDS = {
   account: "spend,actions",
   campaign: "campaign_id,campaign_name,spend,actions",
@@ -1638,45 +1640,24 @@ function addDetailRow(node, level, r) {
   bump(detailChild(s, r.ad_id, r.ad_name));
 }
 
-// 광고비·디비가 있는 것만, 광고비 큰 순
-function detailKids(node) {
-  return Object.values(node.children)
-    .filter((n) => n.spend > 0 || n.count > 0)
-    .sort((a, b) => b.spend - a.spend);
+// 만원만 짧게 (예: 18만, 1.6만)
+function manOnly(n) {
+  return `${(n / 10000).toFixed(1).replace(/\.0$/, "")}만`;
 }
 
-function detailLine(n) {
-  const cpl = n.count > 0 ? manShort(n.spend / n.count) : "-";
-  return `${n.name} ${manShort(n.spend)} · ${n.count}개 · ${cpl}`;
+// 계정 → 캠페인 → 세트 → 광고 중 원하는 단계만 한 줄씩 꺼내기 (위치 글자 포함)
+function detailItems(node, depth, path) {
+  const kids = Object.values(node.children);
+  if (depth === 1) return kids.map((n) => ({ n, path }));
+  return kids.flatMap((c) => detailItems(c, depth - 1, [...path, c.name]));
 }
 
-function detailAccountBlock(node, level) {
-  if (level === "account") {
-    return (
-      `[${node.name}]\n` +
-      `광고비 : ${won(node.spend)}\n` +
-      `디비 : ${node.count}개 (메타 집계)\n` +
-      `단가 : ${node.count > 0 ? won(node.spend / node.count) : "-"}`
-    );
-  }
-  const lines = [`[${node.name}] ${manShort(node.spend)} · ${node.count}개 · ${
-    node.count > 0 ? manShort(node.spend / node.count) : "-"}`];
-  detailKids(node).forEach((c) => {
-    if (level === "campaign") {
-      lines.push(` - ${detailLine(c)}`);
-      return;
-    }
-    lines.push(`▸ ${detailLine(c)}`);
-    detailKids(c).forEach((s) => {
-      if (level === "adset") {
-        lines.push(`   - ${detailLine(s)}`);
-        return;
-      }
-      lines.push(`  · ${detailLine(s)}`);
-      detailKids(s).forEach((a) => lines.push(`      - ${detailLine(a)}`));
-    });
-  });
-  return lines.join("\n");
+// 단가 낮은 순 (디비 0개는 맨 아래, 그 안에서는 광고비 큰 순)
+function byEfficiency(a, b) {
+  const ca = a.n.count > 0 ? a.n.spend / a.n.count : Infinity;
+  const cb = b.n.count > 0 ? b.n.spend / b.n.count : Infinity;
+  if (ca !== cb) return ca - cb;
+  return b.n.spend - a.n.spend;
 }
 
 async function handleAdsDetail(chatId, msgId, level, from, to) {
@@ -1686,7 +1667,7 @@ async function handleAdsDetail(chatId, msgId, level, from, to) {
   const [nodes, realCount] = await Promise.all([
     Promise.all(
       accounts.map(async (a) => {
-        const node = { name: a.label, spend: 0, count: 0, children: {} };
+        const node = { name: a.label, short: a.short, spend: 0, count: 0, children: {} };
         try {
           for (const [f, t] of loanRanges(a, from, to)) {
             const rows = await getInsightRows(a, level, f, t);
@@ -1701,25 +1682,61 @@ async function handleAdsDetail(chatId, msgId, level, from, to) {
     getLeadCount(from, to, "report_leads"),
   ]);
 
-  const shown = nodes.filter((n) => n.spend > 0 || n.count > 0);
+  const live = (n) => n.spend > 0 || n.count > 0;
   const totalSpend = nodes.reduce((s, n) => s + n.spend, 0);
   const metaTotal = nodes.reduce((s, n) => s + n.count, 0);
-
-  let text = `📊 ${DETAIL_TITLES[level]} 광고 보고 (${rangeSuffix(from, to)})\n\n`;
-  text += shown.length
-    ? shown.map((n) => detailAccountBlock(n, level)).join("\n\n")
-    : "이 기간에 광고비가 없습니다.";
-
   const diff = realCount - metaTotal;
   const diffText =
     diff > 0 ? `실제보다 ${diff}개 적음` : diff < 0 ? `실제보다 ${-diff}개 많음` : "실제와 같음";
 
-  text +=
-    `\n\n[합계 · 실제 디비 기준]\n` +
-    `총 광고비 : ${won(totalSpend)}\n` +
-    `총 디비 : ${realCount}개 (디비카트 실제)\n` +
-    `디비 개당 단가 : ${realCount > 0 ? won(totalSpend / realCount) : "-"}\n` +
-    `※ 메타 집계 합계 ${metaTotal}개 (${diffText})`;
+  let text;
+
+  if (level === "account") {
+    // 계정별: 계정마다 자세히
+    const shown = nodes.filter(live);
+    text = `📊 계정별 광고 보고 (${rangeSuffix(from, to)})\n\n`;
+    text += shown.length
+      ? shown
+          .map(
+            (n) =>
+              `[${n.name}]\n` +
+              `광고비 : ${won(n.spend)}\n` +
+              `디비 : ${n.count}개 (메타 집계)\n` +
+              `단가 : ${n.count > 0 ? won(n.spend / n.count) : "-"}`
+          )
+          .join("\n\n")
+      : "이 기간에 광고비가 없습니다.";
+    text +=
+      `\n\n[합계 · 실제 디비 기준]\n` +
+      `총 광고비 : ${won(totalSpend)}\n` +
+      `총 디비 : ${realCount}개 (디비카트 실제)\n` +
+      `디비 개당 단가 : ${realCount > 0 ? won(totalSpend / realCount) : "-"}\n` +
+      `※ 메타 집계 합계 ${metaTotal}개 (${diffText})`;
+  } else {
+    // 캠페인·세트·소재: 단가 낮은 순 순위표
+    const items = nodes
+      .flatMap((acc) => detailItems(acc, DETAIL_DEPTH[level], [acc.short]))
+      .filter((x) => live(x.n))
+      .sort(byEfficiency);
+
+    text = `📊 ${DETAIL_TITLES[level]} 효율 (${rangeSuffix(from, to)})\n광고비 · 디비(메타) · 단가\n\n`;
+    text += items.length
+      ? items
+          .map((x, i) => {
+            const n = x.n;
+            const cpl = n.count > 0 ? manOnly(n.spend / n.count) : "-";
+            return (
+              `${i + 1}. ${n.name} ${manOnly(n.spend)} · ${n.count}개 · ${cpl}\n` +
+              `   ${x.path.join(" > ")}`
+            );
+          })
+          .join("\n")
+      : "이 기간에 광고비가 없습니다.";
+    text +=
+      `\n\n합계 ${manOnly(totalSpend)} · 실제 디비 ${realCount}개 · 단가 ${
+        realCount > 0 ? manOnly(totalSpend / realCount) : "-"}\n` +
+      `※ 메타 집계 ${metaTotal}개 (${diffText})`;
+  }
 
   if (errors.length) text += `\n\n⚠️ ${errors.join("\n⚠️ ")}`;
   await replyLong(chatId, text, msgId);
