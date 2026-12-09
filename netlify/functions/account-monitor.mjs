@@ -19,7 +19,7 @@ const sbHeaders = {
 const ACCOUNTS = [
   { key: "A", id: process.env.META_ACCOUNT_A, token: process.env.META_TOKEN_A, chat: LOAN_CHAT },
   { key: "B", id: process.env.META_ACCOUNT_B, token: process.env.META_TOKEN_B, chat: LOAN_CHAT },
-  { key: "C", id: process.env.META_ACCOUNT_C, token: process.env.META_TOKEN_C, chat: CASH_CHAT },
+  { key: "C", id: process.env.META_ACCOUNT_C, token: process.env.META_TOKEN_C, chat: LOAN_CHAT },
   { key: "G", id: process.env.META_ACCOUNT_GAJEON, token: process.env.META_TOKEN_A, chat: GAJEON_CHAT },
 ];
 
