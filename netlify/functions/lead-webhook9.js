@@ -1,5 +1,17 @@
 // 여성전용 1금융권 대출 랜딩 알림용
+// 순서: ① Supabase 저장 → ② 텔레그램 알림 → ③ 알림 메시지 번호를 기록에 연결(/삭제용)
+// (텔레그램이 늦어도 디비 기록은 먼저 남도록)
 const CHAT_ID = "-5318830146";
+const TABLE = "report_leads";
+
+function sbHeaders(extra) {
+  return {
+    apikey: process.env.SUPABASE_SERVICE_KEY,
+    Authorization: `Bearer ${process.env.SUPABASE_SERVICE_KEY}`,
+    "Content-Type": "application/json",
+    ...(extra || {}),
+  };
+}
 
 function formatApplyTime(date, time) {
   let y, m, d, hh, mm;
@@ -32,32 +44,48 @@ function isMetaApp(agent) {
   return /Instagram|FBAN|FBAV|FB_IAB/i.test(agent);
 }
 
-// Supabase에 디비 1건 기록 (/보고 집계용)
-async function saveLead(name, phone, messageId) {
+// ① Supabase에 디비 1건 기록 → 새 id 돌려받기 (최대 3초)
+async function saveLead(name, phone) {
   try {
-    const res = await fetch(`${process.env.SUPABASE_URL}/rest/v1/report_leads`, {
+    const res = await fetch(`${process.env.SUPABASE_URL}/rest/v1/${TABLE}?select=id`, {
       method: "POST",
-      headers: {
-        apikey: process.env.SUPABASE_SERVICE_KEY,
-        Authorization: `Bearer ${process.env.SUPABASE_SERVICE_KEY}`,
-        "Content-Type": "application/json",
-        Prefer: "return=minimal",
-      },
-      body: JSON.stringify({
-        name,
-        phone,
-        tg_message_id: messageId,
-      }),
+      headers: sbHeaders({ Prefer: "return=representation" }),
+      body: JSON.stringify({ name, phone }),
+      signal: AbortSignal.timeout(3000),
+    });
+    const t = await res.text();
+    if (!res.ok) {
+      console.error("Supabase rejected:", t);
+      return { id: null, log: "supabase error: " + t };
+    }
+    const rows = JSON.parse(t);
+    const id = rows && rows[0] ? rows[0].id : null;
+    return { id, log: "saved id " + id };
+  } catch (err) {
+    console.error("Supabase error:", err);
+    return { id: null, log: "supabase fetch error: " + err.message };
+  }
+}
+
+// ③ 텔레그램 메시지 번호를 기록에 붙이기 (/삭제 매칭용, 최대 1.5초)
+async function linkMessage(id, messageId) {
+  if (!id || !messageId) return "link skipped";
+  try {
+    const res = await fetch(`${process.env.SUPABASE_URL}/rest/v1/${TABLE}?id=eq.${id}`, {
+      method: "PATCH",
+      headers: sbHeaders({ Prefer: "return=minimal" }),
+      body: JSON.stringify({ tg_message_id: messageId }),
+      signal: AbortSignal.timeout(1500),
     });
     if (!res.ok) {
       const t = await res.text();
-      console.error("Supabase rejected:", t);
-      return "supabase error: " + t;
+      console.error("Supabase link rejected:", t);
+      return "link error: " + t;
     }
-    return "saved";
+    return "linked";
   } catch (err) {
-    console.error("Supabase error:", err);
-    return "supabase fetch error: " + err.message;
+    console.error("Supabase link error:", err);
+    return "link fetch error: " + err.message;
   }
 }
 
@@ -84,15 +112,23 @@ exports.handler = async (event) => {
 
   const fromAd = utm || isMetaApp(agent);
 
+  // ① 먼저 저장
+  const saved = await saveLead(name, phone);
+
+  // ② 텔레그램 알림 (저장 실패 시 경고 줄 추가)
   const header = fromAd
     ? `📩 새 리드 접수`
     : `⚠️ 광고유입 아님\n📩 새 리드 접수`;
 
-  const text =
+  let text =
     `${header}\n\n` +
     `이름: ${name}\n` +
     `연락처: ${phone}\n` +
     `신청시각: ${applyTime}`;
+
+  if (!saved.id) {
+    text += `\n\n⚠️ 저장 확인 안 됨 — 시트에 들어왔는지 확인해주세요`;
+  }
 
   let result = "";
   let messageId = null;
@@ -103,6 +139,7 @@ exports.handler = async (event) => {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ chat_id: CHAT_ID, text }),
+        signal: AbortSignal.timeout(5000),
       }
     );
     result = await res.text();
@@ -118,7 +155,8 @@ exports.handler = async (event) => {
     console.error("Telegram error:", err);
   }
 
-  const saved = await saveLead(name, phone, messageId);
+  // ③ 메시지 번호 연결
+  const linked = await linkMessage(saved.id, messageId);
 
   if (debug) {
     return {
@@ -127,8 +165,9 @@ exports.handler = async (event) => {
       body:
         `fromAd: ${fromAd ? "yes" : "no"}\n` +
         `agent: ${agent}\n\n` +
+        `db: ${saved.log}\n\n` +
         `telegram: ${result}\n\n` +
-        `db: ${saved}`,
+        `link: ${linked}`,
     };
   }
 
