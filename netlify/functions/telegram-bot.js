@@ -1544,6 +1544,200 @@ async function runSettleReport(chatId, msgId, arg) {
   else if (r.from === r.to) await handleSettle(chatId, msgId, r.from);
   else await handleSettleRange(chatId, msgId, r.from, r.to, false);
 }
+
+// ===== 여성대출 상세 광고 보고 (디비 (여성대출) 방 전용) =====
+// /광고 계정 · /광고 캠페인 · /광고 세트 · /광고 소재 (+ 기간, /보고 계정 … 도 같음)
+// 계정·캠페인·세트·광고별 디비 수는 메타 "웹사이트 등록 완료" 집계(근사치),
+// 맨 아래 합계는 디비카트 실제 디비 수(report_leads)로 계산
+
+const DETAIL_ACCOUNTS = [
+  { label: "여성대출 01", id: process.env.META_ACCOUNT_B, token: process.env.META_TOKEN_B },
+  { label: "여성대출 02", id: process.env.META_ACCOUNT_C, token: process.env.META_TOKEN_C, split: true },
+  { label: "여성대출 (중단)", id: process.env.META_ACCOUNT_A, token: process.env.META_TOKEN_A },
+];
+
+const DETAIL_LEVELS = { 계정: "account", 캠페인: "campaign", 세트: "adset", 소재: "ad" };
+const DETAIL_TITLES = { account: "계정별", campaign: "캠페인별", adset: "광고 세트별", ad: "광고별" };
+const DETAIL_FIELDS = {
+  account: "spend,actions",
+  campaign: "campaign_id,campaign_name,spend,actions",
+  adset: "campaign_id,campaign_name,adset_id,adset_name,spend,actions",
+  ad: "campaign_id,campaign_name,adset_id,adset_name,ad_id,ad_name,spend,actions",
+};
+
+// 메타 "웹사이트 등록 완료" (앞 순서 우선, 중복으로 세지 않음)
+const REG_TYPES = [
+  "offsite_conversion.fb_pixel_complete_registration",
+  "omni_complete_registration",
+  "complete_registration",
+];
+
+function regCount(actions) {
+  if (!Array.isArray(actions)) return 0;
+  for (const t of REG_TYPES) {
+    const a = actions.find((x) => x.action_type === t);
+    if (a) return Number(a.value) || 0;
+  }
+  return 0;
+}
+
+// 계정 C는 여성대출 기간(CASH_START 전날까지, LOAN_AGAIN_START부터)만
+function loanRanges(acc, from, to) {
+  if (!acc.split) return [[from, to]];
+  const out = [];
+  const lastLoanDay = addDays(CASH_START, -1);
+  const oldTo = to < lastLoanDay ? to : lastLoanDay;
+  if (from <= oldTo) out.push([from, oldTo]);
+  const newFrom = from > LOAN_AGAIN_START ? from : LOAN_AGAIN_START;
+  if (newFrom <= to) out.push([newFrom, to]);
+  return out;
+}
+
+// 메타 인사이트 (level별, 다음 페이지까지)
+async function getInsightRows(acc, level, from, to) {
+  let url =
+    `https://graph.facebook.com/v27.0/act_${acc.id}/insights` +
+    `?level=${level}&fields=${DETAIL_FIELDS[level]}&limit=500` +
+    `&use_unified_attribution_setting=true` +
+    `&time_range=${encodeURIComponent(JSON.stringify({ since: from, until: to }))}` +
+    `&access_token=${acc.token}`;
+  const rows = [];
+  for (let page = 0; url && page < 20; page++) {
+    const res = await fetch(url);
+    const json = await res.json();
+    if (json.error) throw new Error(json.error.message);
+    rows.push(...(json.data || []));
+    url = json.paging && json.paging.next;
+  }
+  return rows;
+}
+
+function detailChild(node, id, name) {
+  if (!node.children[id]) {
+    node.children[id] = { name: name || "(이름 없음)", spend: 0, count: 0, children: {} };
+  }
+  return node.children[id];
+}
+
+// 한 줄을 계정 → 캠페인 → 세트 → 광고 순서로 더하기
+function addDetailRow(node, level, r) {
+  const spend = Number(r.spend || 0);
+  const count = regCount(r.actions);
+  const bump = (n) => {
+    n.spend += spend;
+    n.count += count;
+  };
+  bump(node);
+  if (level === "account") return;
+  const c = detailChild(node, r.campaign_id, r.campaign_name);
+  bump(c);
+  if (level === "campaign") return;
+  const s = detailChild(c, r.adset_id, r.adset_name);
+  bump(s);
+  if (level === "adset") return;
+  bump(detailChild(s, r.ad_id, r.ad_name));
+}
+
+// 광고비·디비가 있는 것만, 광고비 큰 순
+function detailKids(node) {
+  return Object.values(node.children)
+    .filter((n) => n.spend > 0 || n.count > 0)
+    .sort((a, b) => b.spend - a.spend);
+}
+
+function detailLine(n) {
+  const cpl = n.count > 0 ? manShort(n.spend / n.count) : "-";
+  return `${n.name} ${manShort(n.spend)} · ${n.count}개 · ${cpl}`;
+}
+
+function detailAccountBlock(node, level) {
+  if (level === "account") {
+    return (
+      `[${node.name}]\n` +
+      `광고비 : ${won(node.spend)}\n` +
+      `디비 : ${node.count}개 (메타 집계)\n` +
+      `단가 : ${node.count > 0 ? won(node.spend / node.count) : "-"}`
+    );
+  }
+  const lines = [`[${node.name}] ${manShort(node.spend)} · ${node.count}개 · ${
+    node.count > 0 ? manShort(node.spend / node.count) : "-"}`];
+  detailKids(node).forEach((c) => {
+    if (level === "campaign") {
+      lines.push(` - ${detailLine(c)}`);
+      return;
+    }
+    lines.push(`▸ ${detailLine(c)}`);
+    detailKids(c).forEach((s) => {
+      if (level === "adset") {
+        lines.push(`   - ${detailLine(s)}`);
+        return;
+      }
+      lines.push(`  · ${detailLine(s)}`);
+      detailKids(s).forEach((a) => lines.push(`      - ${detailLine(a)}`));
+    });
+  });
+  return lines.join("\n");
+}
+
+async function handleAdsDetail(chatId, msgId, level, from, to) {
+  const errors = [];
+  const accounts = DETAIL_ACCOUNTS.filter((a) => a.id && a.token);
+
+  const [nodes, realCount] = await Promise.all([
+    Promise.all(
+      accounts.map(async (a) => {
+        const node = { name: a.label, spend: 0, count: 0, children: {} };
+        try {
+          for (const [f, t] of loanRanges(a, from, to)) {
+            const rows = await getInsightRows(a, level, f, t);
+            rows.forEach((r) => addDetailRow(node, level, r));
+          }
+        } catch (e) {
+          errors.push(`${a.label} 조회 실패: ${e.message}`);
+        }
+        return node;
+      })
+    ),
+    getLeadCount(from, to, "report_leads"),
+  ]);
+
+  const shown = nodes.filter((n) => n.spend > 0 || n.count > 0);
+  const totalSpend = nodes.reduce((s, n) => s + n.spend, 0);
+  const metaTotal = nodes.reduce((s, n) => s + n.count, 0);
+
+  let text = `📊 ${DETAIL_TITLES[level]} 광고 보고 (${rangeSuffix(from, to)})\n\n`;
+  text += shown.length
+    ? shown.map((n) => detailAccountBlock(n, level)).join("\n\n")
+    : "이 기간에 광고비가 없습니다.";
+
+  const diff = realCount - metaTotal;
+  const diffText =
+    diff > 0 ? `실제보다 ${diff}개 적음` : diff < 0 ? `실제보다 ${-diff}개 많음` : "실제와 같음";
+
+  text +=
+    `\n\n[합계 · 실제 디비 기준]\n` +
+    `총 광고비 : ${won(totalSpend)}\n` +
+    `총 디비 : ${realCount}개 (디비카트 실제)\n` +
+    `디비 개당 단가 : ${realCount > 0 ? won(totalSpend / realCount) : "-"}\n` +
+    `※ 메타 집계 합계 ${metaTotal}개 (${diffText})`;
+
+  if (errors.length) text += `\n\n⚠️ ${errors.join("\n⚠️ ")}`;
+  await replyLong(chatId, text, msgId);
+}
+
+async function runDetailReport(chatId, msgId, word, rest) {
+  const r = parseRangeArg(rest);
+  if (!r) {
+    await reply(
+      chatId,
+      "기간 형식을 확인해주세요.\n예: /광고 계정, /광고 캠페인 어제, /광고 세트 7일, /광고 소재 이번달",
+      msgId
+    );
+    return;
+  }
+  await handleAdsDetail(chatId, msgId, DETAIL_LEVELS[word], r.from, r.to);
+}
+
 exports.handler = async (event) => {
   const secret = event.headers["x-telegram-bot-api-secret-token"];
   if (secret !== process.env.TG_WEBHOOK_SECRET) {
@@ -1613,7 +1807,10 @@ exports.handler = async (event) => {
       else if (cmd === "/상담") await runReport(chatId, id, handleConsultCash, arg);
       else if (cmd === "/삭제") await handleDelete(chatId, msg, "cash_leads");
     } else {
-      if (cmd === "/보고") await runAdsReport(chatId, id, handleAds, arg);
+      const detail =
+        (cmd === "/광고" || cmd === "/보고") && arg.match(/^(계정|캠페인|세트|소재)(.*)$/);
+      if (detail) await runDetailReport(chatId, id, detail[1], detail[2]);
+      else if (cmd === "/보고") await runAdsReport(chatId, id, handleAds, arg);
       else if (cmd === "/삭제") await handleDelete(chatId, msg, "report_leads");
     }
   } catch (err) {
