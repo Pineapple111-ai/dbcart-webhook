@@ -12,8 +12,12 @@ const CASH_CHAT = "-5498536819";   // DB (현금화) 방
 const SHOW_GAJEON = false;
 const SHOW_CASH = false;
 
-// 계정 C 광고비 기준일: 이 날짜부터는 현금화, 전날까지는 여성대출로 계산
+// 계정 C 광고비 기준일
+// - CASH_START 전날까지: 여성대출
+// - CASH_START ~ LOAN_AGAIN_START 전날: 현금화
+// - LOAN_AGAIN_START부터: 다시 여성대출 (메타 계정 이름 "여성대출 02")
 const CASH_START = "2026-11-21";
+const LOAN_AGAIN_START = "2026-12-09";
 
 // 일별 보고 최대 일수
 const MAX_DAILY_DAYS = 62;
@@ -607,30 +611,34 @@ async function calcAds(from, to, accounts, table) {
   return { spend, count, errors };
 }
 
-// 여성대출: 계정 A·B 전체 기간 + 계정 C는 CASH_START 전날까지만
+// 여성대출: 계정 A·B 전체 기간 + 계정 C는 CASH_START 전날까지 + LOAN_AGAIN_START부터
 async function calcLoan(from, to) {
   const lastLoanDay = addDays(CASH_START, -1);
   const cTo = to < lastLoanDay ? to : lastLoanDay;
+  const cNewFrom = from > LOAN_AGAIN_START ? from : LOAN_AGAIN_START;
 
-  const [fixed, cOld, count] = await Promise.all([
+  const [fixed, cOld, cNew, count] = await Promise.all([
     sumSpend(LOAN_ACCOUNTS, from, to),
     sumSpend([ACCOUNT_C], from, cTo),
+    sumSpend([ACCOUNT_C], cNewFrom, to),
     getLeadCount(from, to, "report_leads"),
   ]);
 
   return {
-    spend: fixed.spend + cOld.spend,
+    spend: fixed.spend + cOld.spend + cNew.spend,
     count,
-    errors: [...fixed.errors, ...cOld.errors],
+    errors: [...fixed.errors, ...cOld.errors, ...cNew.errors],
   };
 }
 
-// 현금화: 계정 C의 CASH_START 이후 광고비
+// 현금화: 계정 C의 CASH_START ~ LOAN_AGAIN_START 전날 광고비
 async function calcCash(from, to) {
   const cFrom = from > CASH_START ? from : CASH_START;
+  const lastCashDay = addDays(LOAN_AGAIN_START, -1);
+  const cTo = to < lastCashDay ? to : lastCashDay;
 
   const [c, count] = await Promise.all([
-    sumSpend([ACCOUNT_C], cFrom, to),
+    sumSpend([ACCOUNT_C], cFrom, cTo),
     getLeadCount(from, to, "cash_leads"),
   ]);
 
@@ -745,8 +753,9 @@ async function handleAdsDaily(chatId, msgId, from, to) {
   let totalLeads = 0;
 
   for (let d = to; d >= from; d = addDays(d, -1)) {
-    const loanSpend = sumMaps(loanMaps, d) + (d < CASH_START ? cMap[d] || 0 : 0);
-    const cashSpend = SHOW_CASH && d >= CASH_START ? cMap[d] || 0 : 0;
+    const cIsLoan = d < CASH_START || d >= LOAN_AGAIN_START;
+    const loanSpend = sumMaps(loanMaps, d) + (cIsLoan ? cMap[d] || 0 : 0);
+    const cashSpend = SHOW_CASH && !cIsLoan ? cMap[d] || 0 : 0;
     const gajeonSpend = sumMaps(gajeonMaps, d);
 
     const segs = [
