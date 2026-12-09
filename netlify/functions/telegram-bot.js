@@ -82,6 +82,7 @@ const GUIDE_TEXT =
   "\n" +
   "💳 카드 현황 (카드정리 탭)\n" +
   "/잔액 → 카드별 납부일·납부금액·남은 한도, 납부 합계(만원)\n" +
+  "/충전 → 오늘 VP 한도 복구 합계 + 남은 한도 (/충전 어제, /충전 이번달)\n" +
   "\n" +
   "📝 시트 사용 (예상,미결제 탭)\n" +
   "처리 칸 비움 = 예상, 미결제 = 입금 전, 완료 = 정산 수입에 오늘 날짜로 자동 추가\n" +
@@ -878,7 +879,82 @@ async function handleCard(chatId, msgId) {
 
   await reply(chatId, text, msgId);
 }
+// ===== 카드 충전 (한도 복구) 합계 — /충전 =====
+// 카드한도 웹앱 type=topup: 기간 안의 + 금액(VND) 메일 + 현재 남은 한도 (VP 카드만)
+const VP_TOTAL_TR = 80; // VP 카드 총 한도 (tr)
 
+async function getTopup(from, to) {
+  const url =
+    `${process.env.CARD_URL}?key=${encodeURIComponent(process.env.CARD_KEY)}` +
+    `&type=topup&from=${from}&to=${to}`;
+  const res = await fetch(url, { redirect: "follow" });
+  const json = await res.json();
+  if (json.error) throw new Error("카드한도: " + json.error);
+  return { items: json.items || [], latest: json.latest || null };
+}
+
+// 만원 소수 1자리 (예: 230.7만원)
+function man1(n) {
+  return `${Number(n.toFixed(1)).toLocaleString("ko-KR", { maximumFractionDigits: 1 })}만원`;
+}
+
+async function handleTopup(chatId, msgId, from, to) {
+  const { items, latest } = await getTopup(from, to);
+
+  let text = `💳 카드 충전 (한도 복구) (${rangeSuffix(from, to)})\n\n`;
+
+  if (!items.length) {
+    text += "한도 복구 내역이 없습니다.";
+  } else {
+    if (from === to) {
+      text += items.map((x, i) => `${i + 1}. ${x.time} +${trText(x.amount)}`).join("\n");
+    } else {
+      const days = {};
+      items.forEach((x) => {
+        if (!days[x.date]) days[x.date] = { n: 0, sum: 0 };
+        days[x.date].n++;
+        days[x.date].sum += x.amount;
+      });
+      text +=
+        "[날짜별]\n" +
+        Object.keys(days)
+          .sort()
+          .map((d) => `${shortLabel(d)} ${days[d].n}건 ${trText(days[d].sum)}`)
+          .join("\n");
+    }
+
+    const total = items.reduce((s, x) => s + x.amount, 0);
+    text += `\n\n합계 ${items.length}건 ${trText(total)} (${vndText(total)})`;
+
+    try {
+      const rate = await getRate();
+      text += `\n≈ ${man1((total / 1000000) * rate.manPerTr)} (100동 = ${rate.per100.toFixed(2)}원 · ${rate.source})`;
+      if (rate.warn) text += `\n⚠️ ${rate.warn}`;
+    } catch (e) {
+      text += `\n⚠️ 환율 조회 실패: ${e.message}`;
+    }
+  }
+
+  if (latest) {
+    const [d, t] = String(latest.time).split(" ");
+    text +=
+      `\n\n[현재 남은 한도]\n` +
+      `${trText(latest.limit)} / ${VP_TOTAL_TR}tr (${shortLabel(d)} ${t} 메일 기준)`;
+  }
+  text += `\n※ VP 카드 (VPBank 메일 기준)`;
+
+  await replyLong(chatId, text, msgId);
+}
+
+// /충전: 오늘, /충전 어제, /충전 12/8, /충전 이번달, /충전 12/1~12/9
+async function runTopupReport(chatId, msgId, arg) {
+  const r = parseRangeArg(arg);
+  if (!r) {
+    await reply(chatId, "날짜 형식을 확인해주세요.\n예: /충전, /충전 어제, /충전 12/8, /충전 이번달", msgId);
+    return;
+  }
+  await handleTopup(chatId, msgId, r.from, r.to);
+}
 // 환율 보기 (예: /환율, /환율 15 → 15tr 환산)
 async function handleRate(chatId, msgId, arg) {
   const rate = await getRate();
@@ -1800,6 +1876,7 @@ exports.handler = async (event) => {
       else if (cmd === "/상담현금화") await runReport(chatId, id, handleConsultCash, arg);
       else if (cmd === "/정산") await runSettleReport(chatId, id, arg);
       else if (cmd === "/잔액") await handleCard(chatId, id);
+      else if (cmd === "/충전") await runTopupReport(chatId, id, arg);
       else if (cmd === "/환율") await handleRate(chatId, id, arg);
       else if (cmd === "/송금") await runRemitReport(chatId, id, arg);
       else if (cmd === "/오다상세" || (cmd === "/오다" && arg === "상세")) await handleOdaDetail(chatId, id);
