@@ -1,5 +1,5 @@
 // 디비알림봇 명령어 처리
-// - 보고 방: /광고(기간·일별 가능), /상담(대출), /상담가전, /상담현금화, /정산 (하루 또는 기간), /잔액, /환율, /송금 (하루 또는 기간), /오다 (고객별 총 납부액), /오다상세 (납부 내역 전체), /메뉴 (+ 버튼)
+// - 보고 방: /광고(기간·일별 가능), /상담(대출), /상담가전, /상담현금화, /정산 (하루 또는 기간), /잔액, /환율, /송금 (하루 또는 기간), /오다 (고객별 총 납부액), /오다상세 (납부 내역 전체), /대행비, /대행비시작, /메뉴 (+ 버튼)
 // - 디비 (여성대출) 방: /삭제, /보고 (기간 가능)
 // - 디비 (가전공구) 방: /삭제, /보고 (기간 가능), /상담 (+ 날짜)
 // - DB (현금화) 방: /삭제, /보고 (기간 가능), /상담 (+ 날짜)
@@ -38,11 +38,12 @@ const BTN_CARD = "💳 잔액";
 const BTN_RATE = "💱 환율";
 const BTN_REMIT = "💸 송금";
 const BTN_ODA = "📒 오다";
+const BTN_AGENCY = "💼 대행비";
 
 // /메뉴를 입력하면 고정되는 안내문 (명령어 전체 + 예시)
 const GUIDE_TEXT =
   "📋 보고 메뉴\n" +
-  "버튼: 광고 · 정산 · 상담 · 오다 · 잔액\n" +
+  "버튼: 광고 · 정산 · 상담 · 오다 · 잔액 · 대행비\n" +
   "환율 · 송금 등 나머지는 아래 명령어를 입력하세요.\n" +
   "날짜는 오늘 / 어제 / 11/13 / 2026-11-13 모두 가능해요.\n" +
   "\n" +
@@ -83,6 +84,12 @@ const GUIDE_TEXT =
   "/상담 → 여성대출 오늘 상담 진행 (시작 지점·상담 수·남은 수)\n" +
   "/상담 어제, /상담 12/9 → 그 날\n" +
   "※ 시작 지점은 자동, 바꾸려면 시트 메뉴 상담 → 여기부터 시작\n" +
+  "\n" +
+  "💼 대행비 (광고비 15% 선입금 정산)\n" +
+  "/대행비 → 기준일부터 지금까지 광고비 15% vs 입금한 대행비\n" +
+  "/대행비시작 12/14 → 기준일 바꾸기 (다시 바꿀 때까지 유지)\n" +
+  "/대행비 12/7, /대행비 12/7~12/13 → 그 기간만 한 번 보기\n" +
+  "※ 입금 대행비 = 정산 탭 지출 중 항목이 \"대행비\"인 줄\n" +
   "\n" +
   "💳 카드 현황 (카드정리 탭)\n" +
   "/잔액 → 카드별 납부일·납부금액·남은 한도, 납부 합계(만원)\n" +
@@ -134,7 +141,7 @@ const usePinned = BUTTON_MODE === "pinned" || BUTTON_MODE === "both";
 const REPLY_KEYBOARD = {
   keyboard: [
     [{ text: BTN_ADS }, { text: BTN_SETTLE }, { text: BTN_CONSULT }],
-    [{ text: BTN_ODA }, { text: BTN_CARD }],
+    [{ text: BTN_ODA }, { text: BTN_CARD }, { text: BTN_AGENCY }],
   ],
   resize_keyboard: true,
   is_persistent: true,
@@ -151,6 +158,7 @@ const INLINE_MENU = {
     [
       { text: BTN_ODA, callback_data: "oda" },
       { text: BTN_CARD, callback_data: "card" },
+      { text: BTN_AGENCY, callback_data: "agency" },
     ],
   ],
 };
@@ -959,6 +967,155 @@ async function runTopupReport(chatId, msgId, arg) {
   }
   await handleTopup(chatId, msgId, r.from, r.to);
 }
+
+// ===== 대행비 (광고비 15% 선입금 정산) — /대행비, /대행비시작 =====
+// 광고비 = 여성대출 광고비 (calcLoan, /광고와 같음)
+// 입금 대행비 = 정산 탭에서 구분 "지출" + 항목에 "대행비"가 들어간 줄 (단위대로 만원 환산)
+// 기준일 = /대행비시작으로 저장한 날짜 (app_settings agency_start), 없으면 이번 주 월요일
+const AGENCY_RATE = 0.15;
+const AGENCY_KEY = "agency_start";
+
+function thisMonday() {
+  const today = kstToday();
+  const dow = new Date(today + "T00:00:00Z").getUTCDay(); // 0=일
+  return addDays(today, -((dow + 6) % 7));
+}
+
+async function getAgencyStart() {
+  const rows = await sbGet(`app_settings?select=value&key=eq.${AGENCY_KEY}`);
+  const v = rows.length ? String(rows[0].value || "") : "";
+  return /^\d{4}-\d{2}-\d{2}$/.test(v) ? { date: v, saved: true } : { date: thisMonday(), saved: false };
+}
+
+async function setAgencyStart(date) {
+  const res = await fetch(`${SB_URL}/rest/v1/app_settings?on_conflict=key`, {
+    method: "POST",
+    headers: { ...sbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
+    body: JSON.stringify({ key: AGENCY_KEY, value: date, updated_at: new Date().toISOString() }),
+  });
+  if (!res.ok) throw new Error("기준일 저장 실패 " + res.status);
+}
+
+// 만원 숫자만 (예: 60, 45.5)
+function manNum(n) {
+  return Number(n.toFixed(1)).toLocaleString("ko-KR", { maximumFractionDigits: 1 });
+}
+
+async function handleAgency(chatId, msgId, from, to, note) {
+  const [ads, settle] = await Promise.all([calcLoan(from, to), getSettle(from, to)]);
+
+  const paidRows = settle.rows
+    .filter((r) => r.type === "지출" && String(r.item).includes("대행비"))
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+
+  let rate = null;
+  let rateError = "";
+  if (paidRows.some((r) => r.unit === "tr")) {
+    try {
+      rate = await getRate();
+    } catch (e) {
+      rateError = e.message;
+    }
+  }
+  const toMan = (r) => (r.unit === "tr" ? (rate ? r.amount * rate.manPerTr : 0) : r.amount);
+
+  const spendMan = ads.spend / 10000;
+  const feeMan = spendMan * AGENCY_RATE;
+  const paidMan = paidRows.reduce((s, r) => s + toMan(r), 0);
+  const diff = paidMan - feeMan;
+  const pct = Math.round(AGENCY_RATE * 100);
+
+  let text = `💼 대행비 (${rangeSuffix(from, to)})\n`;
+  if (note) text += `${note}\n`;
+  text +=
+    `\n광고비 합계 : ${man1(spendMan)}\n` +
+    `대행비 ${pct}% : ${man1(feeMan)}\n` +
+    `입금 대행비 : ${man1(paidMan)} (${paidRows.length}회)\n\n`;
+
+  if (Math.abs(diff) < 0.05) {
+    text += `✅ 딱 맞음 (차액 없음)`;
+  } else if (diff > 0) {
+    text +=
+      `✅ 미리 낸 대행비 ${man1(diff)} 남음\n` +
+      `= 광고비 ${man1(diff / AGENCY_RATE)}어치 더 써야 맞춰짐`;
+  } else {
+    text +=
+      `⚠️ 대행비 ${man1(-diff)} 더 내야 함\n` +
+      `(광고비 ${man1(-diff / AGENCY_RATE)}어치가 대행비 없이 쓰임)`;
+  }
+
+  if (paidRows.length) {
+    text +=
+      `\n\n[입금 내역]\n` +
+      paidRows
+        .map((r) => `${shortLabel(r.date)} ${manNum(toMan(r))}${r.unit === "tr" ? ` (${r.amount}tr)` : ""}`)
+        .join(" · ");
+  } else {
+    text += `\n\n정산 탭에 이 기간 대행비 지출이 없습니다.`;
+  }
+
+  if (rate) text += `\n\n${rateLine(rate)}`;
+  if (rateError) text += `\n\n⚠️ 환율 조회 실패 — tr로 적은 대행비는 빠졌습니다: ${esc(rateError)}`;
+  if (ads.errors.length) text += `\n\n⚠️ ${ads.errors.join("\n⚠️ ")}`;
+
+  await reply(chatId, text, msgId);
+}
+
+// /대행비 → 기준일 ~ 오늘, /대행비 12/7 → 12/7 ~ 오늘, /대행비 12/7~12/13 → 그 기간
+async function runAgencyReport(chatId, msgId, arg) {
+  const today = kstToday();
+  const a = (arg || "").trim();
+
+  if (!a) {
+    const st = await getAgencyStart();
+    const from = st.date <= today ? st.date : today;
+    const note = st.saved
+      ? `기준일 ${shortLabel(st.date)}부터 · 바꾸기: /대행비시작 날짜`
+      : `기준일 없음 → 이번 주 월요일부터 · 정하기: /대행비시작 날짜`;
+    await handleAgency(chatId, msgId, from, today, note);
+    return;
+  }
+
+  let r = null;
+  if (a.includes("~") || /[일월]$|이번달|지난달/.test(a.replace(/\s+/g, ""))) {
+    r = parseRangeArg(a);
+  } else {
+    const d = parseDateArg(a);
+    if (d) r = d <= today ? { from: d, to: today } : null;
+  }
+  if (!r) {
+    await reply(
+      chatId,
+      "날짜 형식을 확인해주세요.\n예: /대행비, /대행비 12/7 (그날부터 오늘까지), /대행비 12/7~12/13",
+      msgId
+    );
+    return;
+  }
+  await handleAgency(chatId, msgId, r.from, r.to, "");
+}
+
+// /대행비시작 12/14 → 기준일 저장, /대행비시작 → 지금 기준일 보기
+async function runAgencyStart(chatId, msgId, arg) {
+  const a = (arg || "").trim();
+  if (!a) {
+    const st = await getAgencyStart();
+    await reply(
+      chatId,
+      st.saved
+        ? `지금 대행비 기준일: ${shortLabel(st.date)}\n바꾸려면 /대행비시작 12/14 처럼 입력하세요.`
+        : `저장된 기준일이 없어 이번 주 월요일(${shortLabel(st.date)})부터 계산해요.\n정하려면 /대행비시작 12/14 처럼 입력하세요.`,
+      msgId
+    );
+    return;
+  }
+  const d = parseDateArg(a);
+  if (!d || d > kstToday()) {
+    await reply(chatId, "날짜 형식을 확인해주세요. 오늘이나 지난 날짜만 돼요.\n예: /대행비시작 12/14, /대행비시작 오늘", msgId);
+    return;
+  }
+  await setAgencyStart(d);
+  await handleAgency(chatId, msgId, d, kstToday(), `기준일을 ${shortLabel(d)}로 바꿨어요.`);
+}
 // 환율 보기 (예: /환율, /환율 15 → 15tr 환산)
 async function handleRate(chatId, msgId, arg) {
   const rate = await getRate();
@@ -1672,6 +1829,7 @@ async function handleButton(cq) {
     else if (cq.data === "rate") await handleRate(chatId, null, "");
     else if (cq.data === "remit") await handleRemit(chatId, null, today);
     else if (cq.data === "oda") await handleOda(chatId, null);
+    else if (cq.data === "agency") await runAgencyReport(chatId, null, "");
     // 예전 고정 메시지의 상담 버튼도 계속 작동
     else if (cq.data === "consult") await handleConsult(chatId, null, today);
     else if (cq.data === "consult_g") await handleConsultGajeon(chatId, null, today);
@@ -2002,6 +2160,8 @@ exports.handler = async (event) => {
       else if (cmd === "/상담현금화") await runReport(chatId, id, handleConsultCash, arg);
       else if (cmd === "/정산") await runSettleReport(chatId, id, arg);
       else if (cmd === "/잔액") await handleCard(chatId, id);
+      else if (cmd === "/대행비시작") await runAgencyStart(chatId, id, arg);
+      else if (cmd === "/대행비") await runAgencyReport(chatId, id, arg);
       else if (cmd === "/충전") await runTopupReport(chatId, id, arg);
       else if (cmd === "/환율") await handleRate(chatId, id, arg);
       else if (cmd === "/송금") await runRemitReport(chatId, id, arg);
@@ -2014,6 +2174,7 @@ exports.handler = async (event) => {
       else if (text === BTN_RATE) await handleRate(chatId, id, "");
       else if (text === BTN_REMIT) await handleRemit(chatId, id, today);
       else if (text === BTN_ODA) await handleOda(chatId, id);
+      else if (text === BTN_AGENCY) await runAgencyReport(chatId, id, "");
       // 예전 입력창 버튼이 남아 있어도 작동
       else if (text === BTN_CONSULT || text === BTN_CONSULT_OLD) await handleConsult(chatId, id, today);
       else if (text === BTN_CONSULT_G) await handleConsultGajeon(chatId, id, today);
