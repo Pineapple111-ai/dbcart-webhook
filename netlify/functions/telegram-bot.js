@@ -223,10 +223,14 @@ function parseDateArg(arg) {
   let m = s.match(/^(\d{4})\s*[\/.\-]\s*(\d{1,2})\s*[\/.\-]\s*(\d{1,2})$/);
   if (m) return `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
 
+  // 연도 없이 쓴 날짜(12/28)는 올해로 보되, 오늘보다 한 달 넘게 뒤면 작년으로 봄
+  // (1월에 "/정산 12/28"을 치면 작년 12/28, "/정산 12/20~1/5"도 작년 12/20 ~ 올해 1/5)
   m = s.match(/^(\d{1,2})\s*[\/.\-]\s*(\d{1,2})$/);
   if (m) {
     const y = kstNow().getUTCFullYear();
-    return `${y}-${m[1].padStart(2, "0")}-${m[2].padStart(2, "0")}`;
+    const md = `${m[1].padStart(2, "0")}-${m[2].padStart(2, "0")}`;
+    const d = `${y}-${md}`;
+    return daysBetween(kstToday(), d) > 31 ? `${y - 1}-${md}` : d;
   }
   return null;
 }
