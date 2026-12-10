@@ -1757,7 +1757,7 @@ async function runSettleReport(chatId, msgId, arg) {
 const DETAIL_ACCOUNTS = [
   { label: "여성대출 01", short: "01", id: process.env.META_ACCOUNT_B, token: process.env.META_TOKEN_B },
   { label: "여성대출 02", short: "02", id: process.env.META_ACCOUNT_C, token: process.env.META_TOKEN_C, split: true },
-  { label: "여성대출 (중단)", short: "중단", id: process.env.META_ACCOUNT_A, token: process.env.META_TOKEN_A },
+  { label: "여성대출 03", short: "03", id: process.env.META_ACCOUNT_A, token: process.env.META_TOKEN_A }, // 계정 A (12/10 다시 사용)
 ];
 
 const DETAIL_LEVELS = { 계정: "account", 캠페인: "campaign", 세트: "adset", 소재: "ad" };
