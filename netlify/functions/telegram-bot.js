@@ -29,7 +29,8 @@ const MAX_DAILY_DAYS = 62;
 const BUTTON_MODE = "both";
 
 const BTN_ADS = "📊 광고";
-const BTN_CONSULT = "💬 상담(대출)";
+const BTN_CONSULT = "💬 상담";
+const BTN_CONSULT_OLD = "💬 상담(대출)"; // 예전 입력창 버튼
 const BTN_CONSULT_G = "🛒 상담(가전)";
 const BTN_CONSULT_C = "💰 상담(현금화)";
 const BTN_SETTLE = "🧾 정산";
@@ -41,7 +42,8 @@ const BTN_ODA = "📒 오다";
 // /메뉴를 입력하면 고정되는 안내문 (명령어 전체 + 예시)
 const GUIDE_TEXT =
   "📋 보고 메뉴\n" +
-  "아래 버튼을 누르거나 명령어를 입력하세요.\n" +
+  "버튼: 광고 · 정산 · 상담 · 오다 · 잔액\n" +
+  "환율 · 송금 등 나머지는 아래 명령어를 입력하세요.\n" +
   "날짜는 오늘 / 어제 / 11/13 / 2026-11-13 모두 가능해요.\n" +
   "\n" +
   "📊 광고비\n" +
@@ -131,9 +133,8 @@ const usePinned = BUTTON_MODE === "pinned" || BUTTON_MODE === "both";
 // A: 입력창 아래 버튼
 const REPLY_KEYBOARD = {
   keyboard: [
-    [{ text: BTN_ADS }, { text: BTN_SETTLE }],
-    [{ text: BTN_CARD }, { text: BTN_RATE }],
-    [{ text: BTN_REMIT }, { text: BTN_ODA }],
+    [{ text: BTN_ADS }, { text: BTN_SETTLE }, { text: BTN_CONSULT }],
+    [{ text: BTN_ODA }, { text: BTN_CARD }],
   ],
   resize_keyboard: true,
   is_persistent: true,
@@ -145,14 +146,11 @@ const INLINE_MENU = {
     [
       { text: BTN_ADS, callback_data: "ads" },
       { text: BTN_SETTLE, callback_data: "settle" },
+      { text: BTN_CONSULT, callback_data: "consult" },
     ],
     [
-      { text: BTN_CARD, callback_data: "card" },
-      { text: BTN_RATE, callback_data: "rate" },
-    ],
-    [
-      { text: BTN_REMIT, callback_data: "remit" },
       { text: BTN_ODA, callback_data: "oda" },
+      { text: BTN_CARD, callback_data: "card" },
     ],
   ],
 };
@@ -2018,7 +2016,7 @@ exports.handler = async (event) => {
       else if (text === BTN_REMIT) await handleRemit(chatId, id, today);
       else if (text === BTN_ODA) await handleOda(chatId, id);
       // 예전 입력창 버튼이 남아 있어도 작동
-      else if (text === BTN_CONSULT) await handleConsult(chatId, id, today);
+      else if (text === BTN_CONSULT || text === BTN_CONSULT_OLD) await handleConsult(chatId, id, today);
       else if (text === BTN_CONSULT_G) await handleConsultGajeon(chatId, id, today);
       else if (text === BTN_CONSULT_C) await handleConsultCash(chatId, id, today);
     } else if (chatId === GAJEON_CHAT) {
