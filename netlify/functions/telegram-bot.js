@@ -1127,8 +1127,7 @@ async function handleConsult(chatId, msgId, date) {
     const callDone = cnt("call_status", "통화 완료");
     const callLater = cnt("call_status", "나중 통화 요청");
     const callAbsent = cnt("call_status", "부재");
-    const paid = cnt("result", "납부 완료");
-    const seeking = cnt("result", "구하는 중");
+    const lineIn = cnt("result", "라인 인입");
     const rejected = cnt("result", "거절");
 
     text +=
@@ -1138,8 +1137,8 @@ async function handleConsult(chatId, msgId, date) {
       wait(kakaoOk - replied - kakaoAbsent) +
       `\n3. 통화 : 완료 ${callDone} · 나중 통화 요청 ${callLater} · 부재 ${callAbsent}` +
       wait(replied - callDone - callLater - callAbsent) +
-      `\n4. 최종 : 납부 완료 ${paid} · 구하는 중 ${seeking} · 거절 ${rejected}` +
-      wait(callDone - paid - seeking - rejected);
+      `\n4. 최종 : 라인 인입 ${lineIn} · 거절 ${rejected}` +
+      wait(callDone - lineIn - rejected);
   }
 
   await reply(chatId, text, msgId);
