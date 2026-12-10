@@ -78,7 +78,9 @@ const GUIDE_TEXT =
   "/오다상세 → 고객별 서류·차수·금액·날짜 전체 내역\n" +
   "\n" +
   "💬 상담 현황\n" +
-  "/상담 → 여성대출 오늘 (/상담 어제, /상담 11/13)\n" +
+  "/상담 → 여성대출 오늘 상담 진행 (시작 지점·상담 수·남은 수)\n" +
+  "/상담 어제, /상담 12/9 → 그 날\n" +
+  "※ 시작 지점은 자동, 바꾸려면 시트 메뉴 상담 → 여기부터 시작\n" +
   "\n" +
   "💳 카드 현황 (카드정리 탭)\n" +
   "/잔액 → 카드별 납부일·납부금액·남은 한도, 납부 합계(만원)\n" +
@@ -1018,8 +1020,130 @@ async function consultReport(chatId, msgId, date, table, title) {
   await reply(chatId, text, msgId);
 }
 
+// ===== 여성대출 상담 진행 (/상담) =====
+// - 그날 상담 = 카톡 친추 칸을 그날 처음 고른 디비 (worked_at, 보고용시트가 기록)
+// - 시작 지점 = 그날 시트 메뉴 "상담 → 여기부터 시작"으로 정한 디비 (그날만 적용),
+//              없으면 그 전날까지 마지막으로 상담한 디비의 다음 디비 (자동)
+// - 남은 상담 = 시작 지점부터 그날 안에 들어온 디비 중 그날 끝(오늘이면 지금)까지 상담 안 한 것
+
+async function sbGet(path) {
+  const res = await fetch(`${SB_URL}/rest/v1/${path}`, { headers: sbHeaders });
+  if (!res.ok) throw new Error("Supabase " + res.status);
+  return res.json();
+}
+
+function kstShift(iso) {
+  return new Date(new Date(iso).getTime() + 9 * 60 * 60 * 1000);
+}
+
+function kstDateOf(iso) {
+  return ymd(kstShift(iso));
+}
+
+// 12/9 19:10
+function kstStamp(iso) {
+  const d = kstShift(iso);
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mm = String(d.getUTCMinutes()).padStart(2, "0");
+  return `${shortLabel(ymd(d))} ${hh}:${mm}`;
+}
+
+// 시작 지점: { afterId: 이 번호 다음부터 (null이면 그날 들어온 디비부터), manual: 시트에서 지정했는지 }
+async function consultStart(date) {
+  const dayStart = encodeURIComponent(`${date}T00:00:00+09:00`);
+  const [manual, before] = await Promise.all([
+    sbGet("app_settings?select=value,updated_at&key=eq.consult_start"),
+    sbGet(`report_leads?select=id&deleted=eq.false&worked_at=lt.${dayStart}&order=id.desc&limit=1`),
+  ]);
+  if (manual.length && kstDateOf(manual[0].updated_at) === date && Number(manual[0].value) > 0) {
+    return { afterId: Number(manual[0].value) - 1, manual: true };
+  }
+  if (before.length) return { afterId: Number(before[0].id), manual: false };
+  return { afterId: null, manual: false };
+}
+
+// 시트 A열 번호 (그 디비가 들어온 날의 몇 번째 디비인지)
+async function dayNumber(lead) {
+  const from = encodeURIComponent(`${kstDateOf(lead.created_at)}T00:00:00+09:00`);
+  const res = await fetch(
+    `${SB_URL}/rest/v1/report_leads?select=id&deleted=eq.false&created_at=gte.${from}&id=lte.${lead.id}`,
+    { headers: { ...sbHeaders, Prefer: "count=exact", Range: "0-0" } }
+  );
+  return Number((res.headers.get("content-range") || "").split("/")[1] || 0);
+}
+
 async function handleConsult(chatId, msgId, date) {
-  await consultReport(chatId, msgId, date, "report_leads", "💬 상담 현황(대출)");
+  const isToday = date === kstToday();
+  const dayStart = encodeURIComponent(`${date}T00:00:00+09:00`);
+  const dayEndIso = `${nextDay(date)}T00:00:00+09:00`;
+  const dayEnd = encodeURIComponent(dayEndIso);
+
+  const st = await consultStart(date);
+  const segFilter = st.afterId !== null ? `id=gt.${st.afterId}` : `created_at=gte.${dayStart}`;
+
+  const [seg, worked] = await Promise.all([
+    sbGet(
+      `report_leads?select=id,created_at,name,worked_at&deleted=eq.false&${segFilter}` +
+        `&created_at=lt.${dayEnd}&order=id.asc`
+    ),
+    sbGet(
+      `report_leads?select=kakao,kakao_reply,call_status,result&deleted=eq.false` +
+        `&worked_at=gte.${dayStart}&worked_at=lt.${dayEnd}`
+    ),
+  ]);
+
+  const endTime = new Date(dayEndIso).getTime();
+  const left = seg.filter((r) => !r.worked_at || new Date(r.worked_at).getTime() >= endTime);
+  const dayWord = isToday ? "오늘" : "그날";
+
+  let text = `💬 상담 현황(대출) (${titleSuffix(date)})\n\n`;
+
+  if (seg.length) {
+    const first = seg[0];
+    const no = await dayNumber(first);
+    text +=
+      `시작: ${no ? no + "번 " : ""}${first.name || "-"} (${kstStamp(first.created_at)})` +
+      ` · ${st.manual ? "시트에서 지정" : "자동"}\n\n`;
+  } else {
+    text += `시작 지점 이후 들어온 디비가 없습니다.\n\n`;
+  }
+
+  text +=
+    `- 구간 디비 : ${seg.length}명\n` +
+    `- ${dayWord} 상담 : ${worked.length}명\n` +
+    `- 남은 상담 : ${left.length}명`;
+  if (left.length) {
+    text += `\n  (다음: ${left[0].name || "-"} ${kstStamp(left[0].created_at)})`;
+  } else if (seg.length) {
+    text += ` ✅`;
+  }
+
+  if (worked.length) {
+    const cnt = (field, value) => worked.filter((r) => r[field] === value).length;
+    const wait = (n) => (n > 0 ? ` · 진행 전 ${n}` : "");
+
+    const kakaoOk = cnt("kakao", "가능");
+    const kakaoNo = cnt("kakao", "불가");
+    const replied = cnt("kakao_reply", "답장");
+    const kakaoAbsent = cnt("kakao_reply", "부재");
+    const callDone = cnt("call_status", "통화 완료");
+    const callLater = cnt("call_status", "나중 통화 요청");
+    const callAbsent = cnt("call_status", "부재");
+    const lineIn = cnt("result", "라인 인입");
+    const rejected = cnt("result", "거절");
+
+    text +=
+      `\n\n[${dayWord} 상담 ${worked.length}명 현황]\n` +
+      `1. 카톡 친추 : 가능 ${kakaoOk} · 불가 ${kakaoNo}\n` +
+      `2. 카톡 상담 : 답장 ${replied} · 부재 ${kakaoAbsent}` +
+      wait(kakaoOk - replied - kakaoAbsent) +
+      `\n3. 통화 : 완료 ${callDone} · 나중 통화 요청 ${callLater} · 부재 ${callAbsent}` +
+      wait(replied - callDone - callLater - callAbsent) +
+      `\n4. 최종 : 라인 인입 ${lineIn} · 거절 ${rejected}` +
+      wait(callDone - lineIn - rejected);
+  }
+
+  await reply(chatId, text, msgId);
 }
 
 async function handleConsultGajeon(chatId, msgId, date) {
