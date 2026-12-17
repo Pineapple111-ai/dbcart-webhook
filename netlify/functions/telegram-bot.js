@@ -2134,7 +2134,8 @@ const EXPENSE_GUIDE =
   "\n" +
   "✏️ 고치기: 확인 메시지에 답장으로\n" +
   "항목 대행비 / 이름 홍길동 / 비고 12월분 / 금액 45만 / 금액 30tr / 날짜 12/16\n" +
-  "(그냥 글만 쓰면 항목으로 바뀜)\n" +
+  "지우기: 이름 삭제 / 이름, 비고 삭제\n" +
+  "여러 개는 줄을 바꿔서 한 번에 (그냥 글만 쓰면 항목으로 바뀜)\n" +
   "\n" +
   "단위: 원화는 만원, 동은 tr(백만동)\n" +
   "사진에 설명을 달면 항목으로 써요 (예: 사진 + \"대행비\")\n" +
@@ -2381,29 +2382,45 @@ async function expenseEdit(chatId, msg, draft) {
     return;
   }
   const data = { ...draft.data };
-  const t = msg.text.trim();
-  const m = t.match(/^(항목|이름|비고|메모|금액|날짜)\s*[:：]?\s*(.*)$/);
-  const field = m ? m[1] : "항목";
-  const val = (m ? m[2] : t).trim();
+  const FIELD_KEY = { 항목: "item", 이름: "name", 비고: "note", 메모: "note" };
 
-  if (field === "항목") data.item = val;
-  else if (field === "이름") data.name = val;
-  else if (field === "비고" || field === "메모") data.note = val;
-  else if (field === "금액") {
-    const a = expParseAmount(val, data.unit);
-    if (!a || !a.amount) {
-      await reply(chatId, "금액 형식 예: 금액 45만 / 금액 30tr / 금액 450000원 / 금액 12.5", msg.message_id);
-      return;
+  // 여러 줄로 보내면 줄마다 하나씩 고침
+  for (const line of msg.text.split("\n")) {
+    const t = line.trim();
+    if (!t) continue;
+
+    // 지우기: "이름 삭제", "이름, 비고 삭제", "비고 지워"
+    const delWord = /(삭제|지움|지워|지우기|지워줘|빼기|빼|빼줘|없음|비우기|비워)\s*$/;
+    if (delWord.test(t)) {
+      const fields = t.match(/항목|이름|비고|메모/g) || [];
+      const rest = t.replace(delWord, "").replace(/항목|이름|비고|메모/g, "").replace(/[\s,，·\/와과및랑하고]/g, "");
+      if (fields.length && !rest) {
+        fields.forEach((f) => { data[FIELD_KEY[f]] = ""; });
+        continue;
+      }
     }
-    data.amount = a.amount;
-    data.unit = a.unit;
-  } else if (field === "날짜") {
-    const d = expParseDate(val);
-    if (!d) {
-      await reply(chatId, "날짜 형식 예: 날짜 12/16 / 날짜 어제 / 날짜 2026-12-16", msg.message_id);
-      return;
+
+    const m = t.match(/^(항목|이름|비고|메모|금액|날짜)\s*[:：]?\s*(.*)$/);
+    const field = m ? m[1] : "항목";
+    const val = (m ? m[2] : t).trim();
+
+    if (FIELD_KEY[field]) data[FIELD_KEY[field]] = val;
+    else if (field === "금액") {
+      const a = expParseAmount(val, data.unit);
+      if (!a || !a.amount) {
+        await reply(chatId, "금액 형식 예: 금액 45만 / 금액 30tr / 금액 450000원 / 금액 12.5", msg.message_id);
+        return;
+      }
+      data.amount = a.amount;
+      data.unit = a.unit;
+    } else if (field === "날짜") {
+      const d = expParseDate(val);
+      if (!d) {
+        await reply(chatId, "날짜 형식 예: 날짜 12/16 / 날짜 어제 / 날짜 2026-12-16", msg.message_id);
+        return;
+      }
+      data.date = d;
     }
-    data.date = d;
   }
 
   await expDb(`expense_drafts?id=eq.${draft.id}`, "PATCH", { data }, "return=minimal");
