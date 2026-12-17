@@ -2129,10 +2129,10 @@ const EXPENSE_AI_TIMEOUT = 7000; // 넷리파이 10초 제한 안에 끝나게
 const EXPENSE_GUIDE =
   "🧾 지출 방 사용법\n" +
   "1) 이체 완료 화면 사진을 올리거나\n" +
-  "2) 글로 적기: 대행비 45만 홍길동 / 광고비 30tr / 식비 120000원\n" +
-  "→ 봇이 읽은 내용을 보여주면 [✅ 저장]을 눌러야 정산 탭에 지출로 들어가요.\n" +
+  "2) 글로 적기: 대행비 45만 / 광고비 30tr / 식비 120000원\n" +
+  "→ 봇이 날짜·항목·금액을 보여주면 [✅ 저장]을 눌러야 정산 탭에 지출로 들어가요.\n" +
   "\n" +
-  "✏️ 고치기: 확인 메시지에 답장으로\n" +
+  "✏️ 고치기·추가: 확인 메시지에 답장으로 (이름·비고는 필요할 때만 추가)\n" +
   "항목 대행비 / 이름 홍길동 / 비고 12월분 / 금액 45만 / 금액 30tr / 날짜 12/16\n" +
   "지우기: 이름 삭제 / 이름, 비고 삭제\n" +
   "여러 개는 줄을 바꿔서 한 번에 (그냥 글만 쓰면 항목으로 바뀜)\n" +
@@ -2172,10 +2172,10 @@ function expSummary(d, statusLine) {
     statusLine,
     `📅 날짜: ${d.date}`,
     `🏷 항목: ${d.item || "(없음)"}`,
-    `👤 이름: ${d.name || "(없음)"}`,
-    `📝 비고: ${d.note || "(없음)"}`,
-    `💰 금액: ${expFmtAmount(d)}`,
   ];
+  if (d.name) lines.push(`👤 이름: ${d.name}`);
+  if (d.note) lines.push(`📝 비고: ${d.note}`);
+  lines.push(`💰 금액: ${expFmtAmount(d)}`);
   return lines.join("\n");
 }
 
@@ -2278,8 +2278,8 @@ function expFromAi(ai) {
   return {
     date,
     item: String(ai.item || "").trim(),
-    name: String(ai.recipient || "").trim(),
-    note: String(ai.note || "").trim(),
+    name: "", // 기본은 날짜·항목·금액만. 이름·비고는 답장으로 추가
+    note: "",
     amount: amt.amount,
     unit: amt.unit,
   };
@@ -2354,7 +2354,7 @@ async function handleExpenseMessage(msg) {
     if (!ai.ok || !Number(ai.amount)) {
       await expDb(`expense_drafts?id=eq.${draft.id}`, "PATCH", { status: "failed", data: ai }, "return=minimal");
       await show(
-        `⚠️ 못 읽었어요${ai.reason ? ": " + ai.reason : ""}\n글로 적어서 보내주세요. 예: 대행비 45만 홍길동`
+        `⚠️ 못 읽었어요${ai.reason ? ": " + ai.reason : ""}\n글로 적어서 보내주세요. 예: 대행비 45만`
       );
       return;
     }
@@ -2364,7 +2364,7 @@ async function handleExpenseMessage(msg) {
     await expDb(`expense_drafts?id=eq.${draft.id}`, "PATCH", { status: "pending", data }, "return=minimal");
     await show(
       expSummary(data, "🧾 이렇게 적을까요?") +
-        "\n\n틀리면 이 메시지에 답장으로 고치기 (예: 항목 대행비 / 금액 45만)",
+        "\n\n고치기·추가: 이 메시지에 답장 (예: 항목 대행비 / 금액 45만 / 이름 홍길동 / 비고 12월분)",
       EXP_BUTTONS(draft.id)
     );
   } catch (err) {
@@ -2428,7 +2428,7 @@ async function expenseEdit(chatId, msg, draft) {
     chat_id: chatId,
     message_id: draft.bot_message_id,
     text: expSummary(data, "🧾 이렇게 적을까요? (고침)") +
-      "\n\n틀리면 이 메시지에 답장으로 고치기 (예: 항목 대행비 / 금액 45만)",
+      "\n\n고치기·추가: 이 메시지에 답장 (예: 항목 대행비 / 금액 45만 / 이름 홍길동 / 비고 12월분)",
     reply_markup: EXP_BUTTONS(draft.id),
   });
   await tg("setMessageReaction", {
