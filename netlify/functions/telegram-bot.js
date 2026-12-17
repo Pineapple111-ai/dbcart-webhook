@@ -2123,7 +2123,7 @@ async function runDetailReport(chatId, msgId, word, rest) {
 // - 사진 설명(캡션)에 적은 글은 항목·메모 힌트로 사용
 // - 임시 저장: Supabase expense_drafts (status: reading → pending → saving → saved / cancelled / failed)
 const EXPENSE_CHAT = "-5230553387"; // 지출 방
-const EXPENSE_AI_MODEL = "google/gemini-2.5-flash";
+const EXPENSE_AI_MODEL = "~google/gemini-flash-latest"; // 항상 최신 Gemini Flash (모델이 내려가도 안 멈춤)
 const EXPENSE_AI_TIMEOUT = 7000; // 넷리파이 10초 제한 안에 끝나게
 
 const EXPENSE_GUIDE =
@@ -2209,6 +2209,7 @@ async function expAi(content) {
       body: JSON.stringify({
         model: EXPENSE_AI_MODEL,
         temperature: 0,
+        reasoning: { effort: "low", exclude: true }, // 생각 짧게 → 빨리 답
         response_format: { type: "json_object" },
         messages: [
           { role: "system", content: EXPENSE_PROMPT + `\n오늘(한국시간)은 ${kstToday()}.` },
