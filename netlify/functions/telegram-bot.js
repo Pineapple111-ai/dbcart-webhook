@@ -3,6 +3,7 @@
 // - 디비 (여성대출) 방: /삭제, /보고 (기간 가능)
 // - 디비 (가전공구) 방: /삭제, /보고 (기간 가능), /상담 (+ 날짜)
 // - DB (현금화) 방: /삭제, /보고 (기간 가능), /상담 (+ 날짜)
+// - 지출 방: 이체 사진·글 → AI가 읽고 [저장] → 정산 탭 지출 (/도움)
 const LEAD_CHAT = "-5318830146";   // 디비 (여성대출) 방
 const REPORT_CHAT = "-5391256412"; // 보고 방
 const GAJEON_CHAT = "-5235472796"; // 디비 (가전공구) 방
@@ -2115,6 +2116,369 @@ async function runDetailReport(chatId, msgId, word, rest) {
   await handleAdsDetail(chatId, msgId, DETAIL_LEVELS[word], r.from, r.to);
 }
 
+// ===== 지출 방 (사진·글 → AI가 읽음 → [저장] 누르면 정산 탭에 지출 한 줄) =====
+// - 이체 화면 사진(또는 이미지 파일)이나 "대행비 45만 홍길동" 같은 글을 보내면 봇이 읽어서 확인 메시지
+// - [✅ 저장] → 보고용시트 웹앱 type=addExpense → 정산 탭 맨 아래 "지출" 줄
+// - 확인 메시지에 답장으로 고치기: "항목 대행비", "이름 홍길동", "비고 …", "금액 45만"/"30tr", "날짜 12/16" (그냥 글만 쓰면 항목)
+// - 사진 설명(캡션)에 적은 글은 항목·메모 힌트로 사용
+// - 임시 저장: Supabase expense_drafts (status: reading → pending → saving → saved / cancelled / failed)
+const EXPENSE_CHAT = "-5230553387"; // 지출 방
+const EXPENSE_AI_MODEL = "google/gemini-2.5-flash";
+const EXPENSE_AI_TIMEOUT = 7000; // 넷리파이 10초 제한 안에 끝나게
+
+const EXPENSE_GUIDE =
+  "🧾 지출 방 사용법\n" +
+  "1) 이체 완료 화면 사진을 올리거나\n" +
+  "2) 글로 적기: 대행비 45만 홍길동 / 광고비 30tr / 식비 120000원\n" +
+  "→ 봇이 읽은 내용을 보여주면 [✅ 저장]을 눌러야 정산 탭에 지출로 들어가요.\n" +
+  "\n" +
+  "✏️ 고치기: 확인 메시지에 답장으로\n" +
+  "항목 대행비 / 이름 홍길동 / 비고 12월분 / 금액 45만 / 금액 30tr / 날짜 12/16\n" +
+  "(그냥 글만 쓰면 항목으로 바뀜)\n" +
+  "\n" +
+  "단위: 원화는 만원, 동은 tr(백만동)\n" +
+  "사진에 설명을 달면 항목으로 써요 (예: 사진 + \"대행비\")\n" +
+  "항목에 \"대행비\"가 들어가면 /대행비 보고에도 잡혀요.";
+
+const EXPENSE_PROMPT =
+  "너는 지출 기록 도우미다. 입력은 은행 이체(송금) 완료 화면 사진이거나, 사람이 적은 짧은 지출 메모다.\n" +
+  "아래 JSON 하나만 답하라 (설명·코드블록 없이):\n" +
+  '{"ok":true,"date":"YYYY-MM-DD 또는 null","currency":"KRW 또는 VND","amount":숫자,"recipient":"받는 사람/곳","item":"항목","note":"비고","reason":""}\n' +
+  "규칙:\n" +
+  "- amount는 통화 기본 단위의 실제 금액(원 또는 동). 쉼표·점 천단위 구분 주의 (베트남은 30.000.000 = 3천만동).\n" +
+  "- 글 메모 해석: 'tr' 또는 'triệu' = 1,000,000동, '만' 또는 '만원' = 10,000원, '천' = 1,000원, '원' = KRW, '동'/'đ'/'VND' = VND.\n" +
+  "- 글 메모에 단위가 전혀 없으면 VND로 보고 숫자를 tr(백만동)로 해석 (예: '광고비 30' → 30,000,000 VND).\n" +
+  "- 사진은 통화 표시(원, ₩, KRW, VND, đ, ₫)와 은행으로 판단 (토스·카카오뱅크·국민 등 한국 은행 = KRW, VPBank·Vietcombank·Techcombank·MB·Shinhan Vietnam 등 = VND).\n" +
+  "- recipient: 받는 사람 이름 또는 상호 (베트남어 이름은 원문 그대로, 없으면 빈 문자열).\n" +
+  "- item: 사용자 힌트에 항목이 있으면 그것, 없으면 이체 메모/내용에서 짧게, 그래도 없으면 빈 문자열.\n" +
+  "- note: 이체 메모, 보낸 은행, 수수료 등 참고할 짧은 내용 (없으면 빈 문자열). 계좌번호 전체는 적지 말 것.\n" +
+  "- date: 이체 날짜. 연도가 없으면 null로 두지 말고 MM-DD만 아는 경우 올해로. 날짜를 모르면 null.\n" +
+  "- 이체 화면이나 지출 메모가 아니거나 금액을 못 읽으면 {\"ok\":false,\"reason\":\"짧은 이유\"}.";
+
+function expUnit(currency, amount) {
+  // 원 → 만원, 동 → tr (소수 2자리)
+  const r2 = (n) => Math.round(n * 100) / 100;
+  if (currency === "KRW") return { amount: r2(amount / 10000), unit: "만원" };
+  return { amount: r2(amount / 1000000), unit: "tr" };
+}
+
+function expFmtAmount(d) {
+  return `${d.amount}${d.unit}`;
+}
+
+function expSummary(d, statusLine) {
+  const lines = [
+    statusLine,
+    `📅 날짜: ${d.date}`,
+    `🏷 항목: ${d.item || "(없음)"}`,
+    `👤 이름: ${d.name || "(없음)"}`,
+    `📝 비고: ${d.note || "(없음)"}`,
+    `💰 금액: ${expFmtAmount(d)}`,
+  ];
+  return lines.join("\n");
+}
+
+const EXP_BUTTONS = (id) => ({
+  inline_keyboard: [[
+    { text: "✅ 저장", callback_data: `exp:save:${id}` },
+    { text: "❌ 취소", callback_data: `exp:cancel:${id}` },
+  ]],
+});
+
+async function expDb(path, method, body, prefer) {
+  const res = await fetch(`${SB_URL}/rest/v1/${path}`, {
+    method: method || "GET",
+    headers: { ...sbHeaders, Prefer: prefer || "return=representation" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error("Supabase " + res.status + ": " + text.slice(0, 200));
+  return text ? JSON.parse(text) : null;
+}
+
+async function expAi(content) {
+  const key = process.env.OPENROUTER_API_KEY;
+  if (!key) throw new Error("OPENROUTER_API_KEY 환경변수가 없어요");
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), EXPENSE_AI_TIMEOUT);
+  try {
+    const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: EXPENSE_AI_MODEL,
+        temperature: 0,
+        response_format: { type: "json_object" },
+        messages: [
+          { role: "system", content: EXPENSE_PROMPT + `\n오늘(한국시간)은 ${kstToday()}.` },
+          { role: "user", content },
+        ],
+      }),
+    });
+    const json = await res.json();
+    if (!res.ok) throw new Error("AI " + res.status + ": " + JSON.stringify(json.error || json).slice(0, 150));
+    const raw = (json.choices && json.choices[0] && json.choices[0].message.content) || "";
+    const m = raw.match(/\{[\s\S]*\}/);
+    if (!m) throw new Error("AI 답을 못 읽음");
+    return JSON.parse(m[0]);
+  } catch (e) {
+    if (e.name === "AbortError") throw new Error("AI가 늦어요. 다시 보내주세요");
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 사진 파일 → data URL
+async function expImageUrl(fileId) {
+  const f = await tg("getFile", { file_id: fileId });
+  if (!f.ok) throw new Error("사진을 못 받음");
+  const res = await fetch(`https://api.telegram.org/file/bot${BOT}/${f.result.file_path}`);
+  if (!res.ok) throw new Error("사진 다운로드 실패");
+  const buf = Buffer.from(await res.arrayBuffer());
+  const ext = (f.result.file_path.split(".").pop() || "jpg").toLowerCase();
+  const mime = ext === "png" ? "image/png" : ext === "webp" ? "image/webp" : "image/jpeg";
+  return `data:${mime};base64,${buf.toString("base64")}`;
+}
+
+// "45만", "30tr", "450,000원", "30.000.000동", "12.5" → { amount, unit } (단위가 없으면 fallbackUnit)
+function expParseAmount(s, fallbackUnit) {
+  const t = String(s).replace(/\s/g, "").toLowerCase();
+  const num = (x) => parseFloat(x.replace(/,/g, ""));
+  let m;
+  if ((m = t.match(/^([\d.,]+)(tr|triệu|trieu)$/))) return { amount: num(m[1]), unit: "tr" };
+  if ((m = t.match(/^([\d.,]+)만원?$/))) return { amount: num(m[1]), unit: "만원" };
+  if ((m = t.match(/^([\d,]+)(원|₩|krw)$/))) return expUnit("KRW", num(m[1]));
+  if ((m = t.match(/^([\d.,]+)(동|đ|₫|vnd|d)$/))) {
+    return expUnit("VND", parseFloat(m[1].replace(/[.,]/g, "")));
+  }
+  if ((m = t.match(/^([\d.]+)$/))) return { amount: parseFloat(m[1]), unit: fallbackUnit };
+  return null;
+}
+
+function expParseDate(s) {
+  const t = String(s).trim();
+  let m = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (m) return `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
+  if (t === "오늘") return kstToday();
+  if (t === "어제") return addDays(kstToday(), -1);
+  m = t.match(/^(\d{1,2})[\/.\-](\d{1,2})$/);
+  if (m) return `${kstToday().slice(0, 4)}-${m[1].padStart(2, "0")}-${m[2].padStart(2, "0")}`;
+  return null;
+}
+
+// AI 답 → 시트에 넣을 값
+function expFromAi(ai) {
+  const currency = ai.currency === "KRW" ? "KRW" : "VND";
+  const amt = expUnit(currency, Number(ai.amount) || 0);
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(ai.date || "") ? ai.date : kstToday();
+  return {
+    date,
+    item: String(ai.item || "").trim(),
+    name: String(ai.recipient || "").trim(),
+    note: String(ai.note || "").trim(),
+    amount: amt.amount,
+    unit: amt.unit,
+  };
+}
+
+// 지출 방 새 메시지 (사진 / 이미지 파일 / 글)
+async function handleExpenseMessage(msg) {
+  const chatId = String(msg.chat.id);
+  const text = (msg.text || msg.caption || "").trim();
+  const cmd = (text.match(/^\/\S+/) || [""])[0].replace(/@\w+/, "");
+
+  if (cmd === "/도움" || cmd === "/start" || cmd === "/메뉴" || cmd === "/help") {
+    await reply(chatId, EXPENSE_GUIDE, msg.message_id);
+    return;
+  }
+  if (cmd) return;
+
+  // 확인 메시지에 답장 = 고치기
+  if (msg.text && msg.reply_to_message) {
+    const rows = await expDb(
+      `expense_drafts?chat_id=eq.${chatId}&bot_message_id=eq.${msg.reply_to_message.message_id}&select=*`
+    );
+    if (rows && rows.length) {
+      await expenseEdit(chatId, msg, rows[0]);
+      return;
+    }
+  }
+
+  const photo = msg.photo && msg.photo.length ? msg.photo[msg.photo.length - 1] : null;
+  const docImg =
+    msg.document && /^image\//.test(msg.document.mime_type || "") ? msg.document : null;
+  if (!photo && !docImg && !msg.text) return;
+
+  // 같은 메시지 두 번 처리 방지 (텔레그램 재전송)
+  const ins = await expDb(
+    "expense_drafts?on_conflict=chat_id,src_message_id",
+    "POST",
+    { chat_id: chatId, src_message_id: msg.message_id, status: "reading" },
+    "resolution=ignore-duplicates,return=representation"
+  );
+  if (!ins || !ins.length) return;
+  const draft = ins[0];
+
+  const sent = await tg("sendMessage", {
+    chat_id: chatId,
+    text: "🔍 읽는 중...",
+    reply_to_message_id: msg.message_id,
+  });
+  const botMsgId = sent.ok ? sent.result.message_id : null;
+  await expDb(`expense_drafts?id=eq.${draft.id}`, "PATCH", { bot_message_id: botMsgId }, "return=minimal");
+
+  const show = async (t, markup) => {
+    if (!botMsgId) return reply(chatId, t, msg.message_id);
+    const body = { chat_id: chatId, message_id: botMsgId, text: t };
+    if (markup) body.reply_markup = markup;
+    return tg("editMessageText", body);
+  };
+
+  try {
+    let content;
+    if (photo || docImg) {
+      const url = await expImageUrl((photo || docImg).file_id);
+      content = [
+        { type: "text", text: text ? `사용자 힌트(항목·메모): ${text}` : "사용자 힌트 없음" },
+        { type: "image_url", image_url: { url } },
+      ];
+    } else {
+      content = `지출 메모: ${text}`;
+    }
+
+    const ai = await expAi(content);
+    if (!ai.ok || !Number(ai.amount)) {
+      await expDb(`expense_drafts?id=eq.${draft.id}`, "PATCH", { status: "failed", data: ai }, "return=minimal");
+      await show(
+        `⚠️ 못 읽었어요${ai.reason ? ": " + ai.reason : ""}\n글로 적어서 보내주세요. 예: 대행비 45만 홍길동`
+      );
+      return;
+    }
+
+    const data = expFromAi(ai);
+    if (!data.item && (photo || docImg) && text) data.item = text;
+    await expDb(`expense_drafts?id=eq.${draft.id}`, "PATCH", { status: "pending", data }, "return=minimal");
+    await show(
+      expSummary(data, "🧾 이렇게 적을까요?") +
+        "\n\n틀리면 이 메시지에 답장으로 고치기 (예: 항목 대행비 / 금액 45만)",
+      EXP_BUTTONS(draft.id)
+    );
+  } catch (err) {
+    console.error("expense error:", err);
+    await expDb(`expense_drafts?id=eq.${draft.id}`, "PATCH", { status: "failed" }, "return=minimal").catch(() => {});
+    await show("⚠️ 처리 중 오류: " + err.message);
+  }
+}
+
+// 확인 메시지에 답장으로 고치기
+async function expenseEdit(chatId, msg, draft) {
+  if (draft.status !== "pending" || !draft.data) {
+    const why = draft.status === "saved" ? "이미 저장된 지출이에요. 시트에서 직접 고쳐주세요." : "고칠 수 없는 상태예요.";
+    await reply(chatId, why, msg.message_id);
+    return;
+  }
+  const data = { ...draft.data };
+  const t = msg.text.trim();
+  const m = t.match(/^(항목|이름|비고|메모|금액|날짜)\s*[:：]?\s*(.*)$/);
+  const field = m ? m[1] : "항목";
+  const val = (m ? m[2] : t).trim();
+
+  if (field === "항목") data.item = val;
+  else if (field === "이름") data.name = val;
+  else if (field === "비고" || field === "메모") data.note = val;
+  else if (field === "금액") {
+    const a = expParseAmount(val, data.unit);
+    if (!a || !a.amount) {
+      await reply(chatId, "금액 형식 예: 금액 45만 / 금액 30tr / 금액 450000원 / 금액 12.5", msg.message_id);
+      return;
+    }
+    data.amount = a.amount;
+    data.unit = a.unit;
+  } else if (field === "날짜") {
+    const d = expParseDate(val);
+    if (!d) {
+      await reply(chatId, "날짜 형식 예: 날짜 12/16 / 날짜 어제 / 날짜 2026-12-16", msg.message_id);
+      return;
+    }
+    data.date = d;
+  }
+
+  await expDb(`expense_drafts?id=eq.${draft.id}`, "PATCH", { data }, "return=minimal");
+  await tg("editMessageText", {
+    chat_id: chatId,
+    message_id: draft.bot_message_id,
+    text: expSummary(data, "🧾 이렇게 적을까요? (고침)") +
+      "\n\n틀리면 이 메시지에 답장으로 고치기 (예: 항목 대행비 / 금액 45만)",
+    reply_markup: EXP_BUTTONS(draft.id),
+  });
+  await tg("setMessageReaction", {
+    chat_id: chatId,
+    message_id: msg.message_id,
+    reaction: [{ type: "emoji", emoji: "👌" }],
+  });
+}
+
+// [✅ 저장] / [❌ 취소]
+async function handleExpenseButton(cq) {
+  const chatId = String(cq.message.chat.id);
+  const [, action, id] = String(cq.data).split(":");
+  const answer = (text) => tg("answerCallbackQuery", { callback_query_id: cq.id, text });
+
+  if (action === "cancel") {
+    const rows = await expDb(
+      `expense_drafts?id=eq.${id}&status=eq.pending`, "PATCH", { status: "cancelled" }
+    );
+    if (!rows || !rows.length) return answer("이미 처리된 지출이에요");
+    await answer("취소했어요");
+    await tg("editMessageText", {
+      chat_id: chatId,
+      message_id: cq.message.message_id,
+      text: expSummary(rows[0].data, "❌ 취소함 (시트에 안 적음)"),
+    });
+    return;
+  }
+
+  if (action !== "save") return answer("");
+
+  // 먼저 "저장 중"으로 바꿔서 두 번 눌러도 한 번만 적히게
+  const rows = await expDb(
+    `expense_drafts?id=eq.${id}&status=eq.pending`, "PATCH", { status: "saving" }
+  );
+  if (!rows || !rows.length) return answer("이미 처리된 지출이에요");
+  await answer("저장 중...");
+  const d = rows[0].data;
+
+  try {
+    const q = new URLSearchParams({
+      key: process.env.SETTLE_KEY,
+      type: "addExpense",
+      ref: String(id),
+      date: d.date,
+      item: d.item || "",
+      name: d.name || "",
+      note: d.note || "",
+      amount: String(d.amount),
+      unit: d.unit,
+    });
+    const res = await fetch(`${process.env.SETTLE_URL}?${q.toString()}`, { redirect: "follow" });
+    const json = await res.json();
+    if (!json.ok) throw new Error(json.error || "시트 저장 실패");
+
+    await expDb(`expense_drafts?id=eq.${id}`, "PATCH", { status: "saved", sheet_row: json.row }, "return=minimal");
+    await tg("editMessageText", {
+      chat_id: chatId,
+      message_id: cq.message.message_id,
+      text: expSummary(d, `✅ 정산 탭에 지출로 저장함 (${json.row}행)`),
+    });
+  } catch (err) {
+    console.error("expense save error:", err);
+    await expDb(`expense_drafts?id=eq.${id}`, "PATCH", { status: "pending" }, "return=minimal").catch(() => {});
+    await reply(chatId, "⚠️ 저장 실패: " + err.message + "\n[✅ 저장]을 다시 눌러주세요.", cq.message.message_id);
+  }
+}
+
 exports.handler = async (event) => {
   const secret = event.headers["x-telegram-bot-api-secret-token"];
   if (secret !== process.env.TG_WEBHOOK_SECRET) {
@@ -2129,7 +2493,28 @@ exports.handler = async (event) => {
   }
 
   if (update.callback_query) {
-    await handleButton(update.callback_query);
+    const cq = update.callback_query;
+    if (String(cq.data || "").startsWith("exp:")) {
+      try {
+        await handleExpenseButton(cq);
+      } catch (err) {
+        console.error("expense button error:", err);
+        await reply(String(cq.message.chat.id), "⚠️ 처리 중 오류: " + err.message);
+      }
+    } else {
+      await handleButton(cq);
+    }
+    return { statusCode: 200, body: "OK" };
+  }
+
+  // 지출 방: 사진·이미지 파일·글 모두 받음
+  if (update.message && String(update.message.chat.id) === EXPENSE_CHAT) {
+    try {
+      await handleExpenseMessage(update.message);
+    } catch (err) {
+      console.error("expense message error:", err);
+      await reply(EXPENSE_CHAT, "⚠️ 처리 중 오류: " + err.message, update.message.message_id);
+    }
     return { statusCode: 200, body: "OK" };
   }
 
