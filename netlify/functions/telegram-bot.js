@@ -787,7 +787,9 @@ async function handleAdsDaily(chatId, msgId, from, to) {
     } else {
       lines.push(
         `${shortLabel(d)} 합계 ${manShort(daySpend)} — ` +
-          segs.map((s) => `${s.name} ${manShort(s.spend)}(${s.count}개)`).join(" / ")
+          segs
+            .map((s) => `${s.name} ${manShort(s.spend)}(${s.count}개 · 단가 ${s.count > 0 ? manShort(s.spend / s.count) : "-"})`)
+            .join(" / ")
       );
     }
   }
@@ -795,7 +797,8 @@ async function handleAdsDaily(chatId, msgId, from, to) {
   let text =
     `📊 광고 일별 (${rangeSuffix(from, to)})\n\n` +
     lines.join("\n") +
-    `\n\n[기간 합계] 광고비 ${won(totalSpend)} · 디비 ${totalLeads}개`;
+    `\n\n[기간 합계] 광고비 ${won(totalSpend)} · 디비 ${totalLeads}개\n` +
+    `디비 개당 단가 : ${totalLeads > 0 ? won(totalSpend / totalLeads) : "-"}`;
 
   if (errors.length) text += `\n\n⚠️ ${errors.join("\n⚠️ ")}`;
   await replyLong(chatId, text, msgId);
